@@ -1,4 +1,5 @@
 from flax import linen as nn
+import jax
 import jax.numpy as jnp
 
 from . import transformer
@@ -32,3 +33,24 @@ class GPTModel(nn.Module):
             out = transformer_layer(out, train)
         out = self.layer_norm(out)
         return self.output_proj(out)
+    
+    def count_trainable_parameters(self, params) -> tuple[int, float]:
+        """Count trainable parameters excluding token_embed and output_proj.
+        
+        Args:
+            params: The model parameters (from model.init())
+            
+        Returns:
+            tuple: (total_params, size_in_megabytes)
+                - total_params: Total number of trainable parameters (excluding embeddings and output projection)
+                - size_in_megabytes: Size in MB based on actual parameter dtypes
+        """
+        total = 0
+        total_bytes = 0
+        for key, value in params['params'].items():
+            if key not in ['output_proj']:
+                for x in jax.tree.leaves(value):
+                    total += x.size
+                    total_bytes += x.nbytes
+        size_mb = total_bytes / (1024 ** 2)
+        return total, size_mb
