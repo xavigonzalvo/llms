@@ -31,8 +31,8 @@ def test_different_weights():
     v = jax.random.normal(subkeys[2], (batch_size, seq_len, input_dim))
     
     # Initialize both models with different seeds
-    mha = MultiHeadAttention(num_heads=num_heads, hidden=hidden)
-    mha_seq = MultiHeadAttentionSequential(num_heads=num_heads, hidden=hidden)
+    mha = MultiHeadAttention(num_heads=num_heads, hidden=hidden, use_bias=True)
+    mha_seq = MultiHeadAttentionSequential(num_heads=num_heads, hidden=hidden, use_bias=True)
     
     key, *subkeys = jax.random.split(key, 3)
     vars_mha = mha.init(subkeys[0], q, k, v, train=False)
@@ -77,12 +77,12 @@ def test_same_weights():
     print()
     
     # Initialize sequential model
-    mha_seq = MultiHeadAttentionSequential(num_heads=num_heads, hidden=hidden, dropout_rate=0.0)
+    mha_seq = MultiHeadAttentionSequential(num_heads=num_heads, hidden=hidden, dropout_rate=0.0, use_bias=True)
     key, subkey = jax.random.split(key)
     vars_seq = mha_seq.init(subkey, q, k, v, train=False)
     
     # Initialize parallel model
-    mha = MultiHeadAttention(num_heads=num_heads, hidden=hidden, dropout_rate=0.0, output_project=False)
+    mha = MultiHeadAttention(num_heads=num_heads, hidden=hidden, dropout_rate=0.0, use_bias=True, output_project=False)
     key, subkey = jax.random.split(key)
     vars_mha = mha.init(subkey, q, k, v, train=False)
     
@@ -93,10 +93,13 @@ def test_same_weights():
     
     for proj_idx, proj_name in enumerate(['Dense_0', 'Dense_1', 'Dense_2']):
         kernels = [seq_params[hk][proj_name]['kernel'] for hk in head_keys]
-        biases = [seq_params[hk][proj_name]['bias'] for hk in head_keys]
         
         vars_mha_unfreeze['params'][proj_name]['kernel'] = jnp.concatenate(kernels, axis=-1)
-        vars_mha_unfreeze['params'][proj_name]['bias'] = jnp.concatenate(biases, axis=-1)
+        
+        # Only copy bias if it exists (when use_bias=True)
+        if 'bias' in seq_params[head_keys[0]][proj_name]:
+            biases = [seq_params[hk][proj_name]['bias'] for hk in head_keys]
+            vars_mha_unfreeze['params'][proj_name]['bias'] = jnp.concatenate(biases, axis=-1)
     
     vars_mha_shared = freeze(vars_mha_unfreeze)
     
@@ -146,7 +149,7 @@ def test_attention_properties():
     # Test both models
     for name, model_cls in [("MultiHeadAttentionSequential", MultiHeadAttentionSequential),
                             ("MultiHeadAttention", MultiHeadAttention)]:
-        model = model_cls(num_heads=num_heads, hidden=hidden)
+        model = model_cls(num_heads=num_heads, hidden=hidden, use_bias=True)
         key, subkey = jax.random.split(key)
         variables = model.init(subkey, q, k, v, train=False)
         output = model.apply(variables, q, k, v, train=False)

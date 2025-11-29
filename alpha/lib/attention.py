@@ -5,6 +5,7 @@ import jax.numpy as jnp
 class CasualAttention(nn.Module):
     hidden: int
     dropout_rate: float = 0.0
+    use_bias: bool = False
 
     @nn.compact
     def __call__(self, q, k, v, train: bool):
@@ -13,9 +14,9 @@ class CasualAttention(nn.Module):
             "buffers", "mask", lambda: jnp.tril(jnp.ones((q.shape[1], q.shape[1]))))
 
         # dimensions: batch_size x seq_len x hidden
-        q_proj = nn.Dense(self.hidden)(q)
-        k_proj = nn.Dense(self.hidden)(k)
-        v_proj = nn.Dense(self.hidden)(v)
+        q_proj = nn.Dense(self.hidden, use_bias=self.use_bias)(q)
+        k_proj = nn.Dense(self.hidden, use_bias=self.use_bias)(k)
+        v_proj = nn.Dense(self.hidden, use_bias=self.use_bias)(v)
         # (batch_size x seq_len x hidden) x (batch_size x hidden x seq_len)
         attention_scores = q_proj @ jnp.transpose(k_proj, axes=(0, 2, 1))
         d_k = k_proj.shape[-1]
@@ -29,9 +30,10 @@ class MultiHeadAttentionSequential(nn.Module):
     num_heads: int
     hidden: int
     dropout_rate: float = 0.0
+    use_bias: bool = False
 
     def setup(self):
-        self.heads = [CasualAttention(self.hidden, self.dropout_rate)
+        self.heads = [CasualAttention(self.hidden, self.dropout_rate, self.use_bias)
                       for _ in range(self.num_heads)]
 
     @nn.compact
@@ -43,6 +45,7 @@ class MultiHeadAttentionSequential(nn.Module):
 class MultiHeadAttention(nn.Module):
     num_heads: int
     hidden: int
+    use_bias: bool = False
     dropout_rate: float = 0.0
     output_project: bool = True
 
@@ -54,9 +57,9 @@ class MultiHeadAttention(nn.Module):
         
         batch_size, seq_len, _ = q.shape
 
-        q_proj = nn.Dense(self.hidden * self.num_heads)(q)
-        k_proj = nn.Dense(self.hidden * self.num_heads)(k)
-        v_proj = nn.Dense(self.hidden * self.num_heads)(v)
+        q_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(q)
+        k_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(k)
+        v_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(v)
 
         # projection dimensions: batch_size x seq_len x num_heads x hidden
         q_proj = jnp.reshape(q_proj, (batch_size, seq_len, self.num_heads, self.hidden))
