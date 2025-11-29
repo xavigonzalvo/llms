@@ -1,0 +1,6 @@
+jupyter
+ipykernel
+tiktoken
+flax
+jax
+jaxlib
