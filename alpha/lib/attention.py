@@ -44,6 +44,7 @@ class MultiHeadAttention(nn.Module):
     num_heads: int
     hidden: int
     dropout_rate: float = 0.0
+    output_project: bool = True
 
     @nn.compact
     def __call__(self, q, k, v, train: bool):
@@ -75,5 +76,10 @@ class MultiHeadAttention(nn.Module):
         attention_weights = nn.softmax(masked_attention_scores / d_k ** 0.5, axis=-1)
         attention_weights = nn.Dropout(self.dropout_rate)(attention_weights, deterministic=not train)
         # batch_size x num_heads x seq_len x hidden -> batch_size x seq_len x num_heads x hidden
-        return jnp.transpose(attention_weights @ v_proj, axes=(0, 2, 1, 3)).reshape(
+        context_weights = jnp.transpose(attention_weights @ v_proj, axes=(0, 2, 1, 3)).reshape(
             batch_size, seq_len, self.num_heads * self.hidden)
+
+        if self.output_project:        
+            return nn.Dense(self.hidden * self.num_heads)(context_weights)
+        else:
+            return context_weights

@@ -82,7 +82,7 @@ def test_same_weights():
     vars_seq = mha_seq.init(subkey, q, k, v, train=False)
     
     # Initialize parallel model
-    mha = MultiHeadAttention(num_heads=num_heads, hidden=hidden, dropout_rate=0.0)
+    mha = MultiHeadAttention(num_heads=num_heads, hidden=hidden, dropout_rate=0.0, output_project=False)
     key, subkey = jax.random.split(key)
     vars_mha = mha.init(subkey, q, k, v, train=False)
     
