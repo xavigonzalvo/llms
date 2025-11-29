@@ -23,7 +23,7 @@ class GPTModel(nn.Module):
         self.output_proj = nn.Dense(self.config["vocab_size"], use_bias=False)
     
     def __call__(self, x, train: bool):
-        batch_size, seq_len = x.shape
+        _, seq_len = x.shape
         token_embeds = self.token_embed(x)
         pos_embeds = self.pos_embed(jnp.arange(seq_len))
         out = token_embeds + pos_embeds

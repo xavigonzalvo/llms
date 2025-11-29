@@ -51,11 +51,10 @@ class MultiHeadAttention(nn.Module):
 
     @nn.compact
     def __call__(self, q, k, v, train: bool):
+        batch_size, seq_len, _ = q.shape
         # Attention scores are batch_size x seq_len x seq_len
         mask = self.variable(
-            "buffers", "mask", lambda: jnp.tril(jnp.ones((q.shape[1], q.shape[1]))))
-        
-        batch_size, seq_len, _ = q.shape
+            "buffers", "mask", lambda: jnp.tril(jnp.ones((seq_len, seq_len))))
 
         q_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(q)
         k_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(k)
