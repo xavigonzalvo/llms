@@ -36,6 +36,20 @@ def save_checkpoint(checkpoint_dir, step, params, metrics):
     print(f"  Saved checkpoint to {checkpoint_path}")
 
 
+def generate_and_print_sample(model, params, gpt_tokenizer, context_length,
+                              start_context="Every effort moves you"):
+    """Generate and print sample text from the model."""
+    max_new_tokens = 50
+    token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, start_context)
+    predicted_token_ids = tokenizer.generate_text_simple(
+        model, params, token_ids, max_new_tokens, context_length)
+    generated_text = tokenizer.token_ids_to_text(
+        gpt_tokenizer, predicted_token_ids)
+    print("\n--- Sample Generated Text ---")
+    print(generated_text)
+    print("-----------------------------\n")
+
+
 def main():
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='Train LLM with JAX')
@@ -189,6 +203,10 @@ def main():
             
             # Save checkpoint
             if step % config['checkpoint_every'] == 0:
+                generate_and_print_sample(
+                    gpt_model, params, gpt_tokenizer,
+                    model_config['context_length'])
+                print("Saving checkpoint...")
                 save_checkpoint(config['checkpoint_dir'], step, params, metrics)
     
     total_time = time.time() - start_time

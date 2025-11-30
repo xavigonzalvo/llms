@@ -20,7 +20,8 @@ class CasualAttention(nn.Module):
         # (batch_size x seq_len x hidden) x (batch_size x hidden x seq_len)
         attention_scores = q_proj @ jnp.transpose(k_proj, axes=(0, 2, 1))
         d_k = k_proj.shape[-1]
-        masked_attention_scores = jnp.where(mask.value, attention_scores, -jnp.inf)
+        seq_len = q.shape[1]
+        masked_attention_scores = jnp.where(mask.value[:seq_len, :seq_len], attention_scores, -jnp.inf)
         attention_weights = nn.softmax(masked_attention_scores / d_k ** 0.5, axis=-1)
         attention_weights = nn.Dropout(self.dropout_rate)(attention_weights, deterministic=not train)
         return attention_weights @ v_proj
@@ -74,7 +75,7 @@ class MultiHeadAttention(nn.Module):
         attention_scores = q_proj @ jnp.transpose(k_proj, axes=(0, 1, 3, 2))
 
         d_k = k_proj.shape[-1]
-        masked_attention_scores = jnp.where(mask.value, attention_scores, -jnp.inf)
+        masked_attention_scores = jnp.where(mask.value[:seq_len, :seq_len], attention_scores, -jnp.inf)
         attention_weights = nn.softmax(masked_attention_scores / d_k ** 0.5, axis=-1)
         attention_weights = nn.Dropout(self.dropout_rate)(attention_weights, deterministic=not train)
         # batch_size x num_heads x seq_len x hidden -> batch_size x seq_len x num_heads x hidden
