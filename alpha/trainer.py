@@ -1,0 +1,214 @@
+"""
+Train LLM on small dataset using JAX.
+"""
+import time
+import pickle
+import argparse
+from pathlib import Path
+import jax
+import jax.numpy as jnp
+import optax
+
+from lib import data_utils
+from lib import tokenizer
+from lib import model
+from lib import model_configs
+
+
+def save_checkpoint(checkpoint_dir, step, params, metrics):
+    """Save training checkpoint"""
+    checkpoint_dir = Path(checkpoint_dir)
+    checkpoint_dir.mkdir(exist_ok=True)
+    
+    checkpoint = {
+        'step': step,
+        'params': params,
+        'metrics': metrics
+    }
+    
+    if isinstance(step, int):
+        checkpoint_path = checkpoint_dir / f'checkpoint_{step:04d}.pkl'
+    else:
+        checkpoint_path = checkpoint_dir / f'checkpoint_{step}.pkl'
+    with open(checkpoint_path, 'wb') as f:
+        pickle.dump(checkpoint, f)
+    
+    print(f"  Saved checkpoint to {checkpoint_path}")
+
+
+def main():
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description='Train LLM with JAX')
+    parser.add_argument('--train-steps', type=int, default=8000,
+                        help='Number of training steps (default: 8000)')
+    parser.add_argument('--batch-size', type=int, default=2,
+                        help='Batch size (default: 2)')
+    parser.add_argument('--learning-rate', type=float, default=0.0004,
+                        help='Initial learning rate (default: 0.004)')
+    parser.add_argument('--weight-decay', type=float, default=0.1,
+                        help='Weight decay for AdamW optimizer (default: 0.1)')
+    parser.add_argument('--eval-every', type=int, default=200,
+                        help='Evaluate every N steps (default: 200)')
+    parser.add_argument('--checkpoint-every', type=int, default=1000,
+                        help='Save checkpoint every N steps (default: 1000)')
+    parser.add_argument('--checkpoint-dir', type=str, default='./checkpoints',
+                        help='Directory to save checkpoints (default: ./checkpoints)')
+    parser.add_argument('--warmup-steps', type=int, default=800,
+                        help='Number of warmup steps for learning rate schedule (default: 800)')
+    parser.add_argument('--train_ratio', type=float, default=0.9,
+                        help='Ratio of training data (default: 0.9)')
+    parser.add_argument('--max-length', type=int, default=32,
+                        help='Maximum sequence length (default: 32)')
+    parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
+                        help='Model name/config to use (default: gpt-124m-short-context)')
+    args = parser.parse_args()
+    
+    # Check devices
+    devices = jax.devices()
+    print(f"\nDevices: {devices}")
+    print(f"Backend: {jax.default_backend()}")
+
+    model_config = model_configs.get_config(args.model_name)
+
+    # Training configuration
+    config = {
+        'batch_size': args.batch_size,
+        'train_steps': args.train_steps,
+        'eval_every': args.eval_every,
+        'checkpoint_every': args.checkpoint_every,
+        'learning_rate': args.learning_rate,
+        'weight_decay': args.weight_decay,
+        'warmup_steps': args.warmup_steps,
+        'train_ratio': args.train_ratio,
+        'max_length': args.max_length,
+        'model_name': args.model_name,
+        'checkpoint_dir': args.checkpoint_dir,
+        'stride': model_config['context_length'],
+    }
+
+    print("\nConfiguration:")
+    for key, value in config.items():
+        print(f"  {key}: {value}")
+
+    gpt_tokenizer = tokenizer.get_tokenizer()
+
+    # Load dataset
+    print("\nLoading dataset...")
+    text_data = data_utils.get_data()
+    (train_ds, val_ds) = data_utils.get_dataset(
+        text_data, gpt_tokenizer, config['train_ratio'],
+        config['max_length'], config['batch_size'],
+        config['stride'])
+    
+    # Convert TF datasets to JAX iterators
+    train_iter = data_utils.ds_as_jax(train_ds)
+    val_iter = data_utils.ds_as_jax(val_ds)
+    
+    # Initialize model
+    rng = jax.random.PRNGKey(42)
+    rng, init_rng = jax.random.split(rng)
+    
+    print("\nInitializing model...")
+    gpt_model = model.GPTModel(model_config)
+    params = model.create_model_params(init_rng, gpt_model, model_config)
+
+    # Count parameters
+    num_params, _ = gpt_model.count_trainable_parameters(params)
+    print(f"Model parameters: {num_params:,}")
+
+    # # Create optimizer with cosine decay schedule and warmup
+    # print(f"Using cosine learning rate schedule with {config['warmup_steps']} warmup steps")
+    # schedule = optax.warmup_cosine_decay_schedule(
+    #     init_value=0.0,
+    #     peak_value=config['learning_rate'],
+    #     warmup_steps=config['warmup_steps'],
+    #     decay_steps=config['train_steps'],
+    #     end_value=config['learning_rate'] * 0.01  # Decay to 1% of peak
+    # )
+    optimizer = optax.adamw(
+        learning_rate=config['learning_rate'], weight_decay=config['weight_decay'])
+    opt_state = optimizer.init(params)
+
+    # Metrics storage
+    metrics = {
+        'steps': [],
+        'train_loss': [],
+        'val_loss': []
+    }
+    
+    # Training loop
+    print("\n" + "-"*60)
+    print("Starting training...")
+    print("-"*60)
+    
+    start_time = time.time()
+    best_loss = float('inf')
+    
+    step = 0
+    for inputs, targets in train_iter:
+        step += 1
+        if step > config['train_steps']:
+            break
+        
+        # Generate dropout key
+        rng, dropout_rng = jax.random.split(rng)
+        
+        # Training step
+        train_loss, grads = jax.value_and_grad(lambda p: gpt_model.compute_loss(p, inputs, targets, dropout_rng))(params)
+        updates, opt_state = optimizer.update(grads, opt_state, params)
+        params = optax.apply_updates(params, updates)
+        
+        # Evaluation
+        if step % config['eval_every'] == 0 or step == 1:
+            # Evaluate on full validation set (no dropout)
+            val_losses = []
+            val_iter_eval = data_utils.ds_as_jax(val_ds)
+            for val_inputs, val_targets in val_iter_eval:
+                val_loss = gpt_model.compute_loss(params, val_inputs, val_targets, train=False)
+                val_losses.append(float(val_loss))
+            
+            val_loss = jnp.mean(jnp.array(val_losses))
+            
+            # Track best loss
+            if val_loss < best_loss:
+                best_loss = val_loss
+            
+            # Store metrics
+            metrics['steps'].append(step)
+            metrics['train_loss'].append(float(train_loss))
+            metrics['val_loss'].append(float(val_loss))
+            
+            elapsed = time.time() - start_time
+            samples_per_sec = step * config['batch_size'] / elapsed
+            
+            print(f"Step {step:5d} | "
+                  f"Train Loss: {train_loss:.4f} | "
+                  f"Val Loss: {val_loss:.4f} | "
+                  f"Best Loss: {best_loss:.4f} | "
+                  f"{samples_per_sec:.0f} samples/s")
+            
+            # Save checkpoint
+            if step % config['checkpoint_every'] == 0:
+                save_checkpoint(config['checkpoint_dir'], step, params, metrics)
+    
+    total_time = time.time() - start_time
+    
+    print("\n" + "-"*60)
+    print("Training completed!")
+    print("-"*60)
+    print(f"Total time: {total_time:.2f} seconds")
+    print(f"Average throughput: {config['train_steps'] * config['batch_size'] / total_time:.0f} samples/s")
+    print(f"Final train loss: {metrics['train_loss'][-1]:.4f}")
+    print(f"Final val loss: {metrics['val_loss'][-1]:.4f}")
+
+    # Save final checkpoint
+    print("\nSaving final checkpoint...")
+    save_checkpoint(config['checkpoint_dir'], 'alexnet_final', params, metrics)
+    
+    print("\n" + "="*60)
+    print("All done! ✓")
+    print("="*60 + "\n")
+
+
+if __name__ == "__main__":
+    main()
