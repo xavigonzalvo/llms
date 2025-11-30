@@ -26,10 +26,14 @@ def token_ids_to_text(tokenizer, token_ids: jnp.ndarray) -> str:
 
 def generate_text_simple(model, params, token_ids: jnp.ndarray,
                          max_new_tokens: int, context_length: int) -> jnp.ndarray:
+    """Generate text by autoregressively predicting new tokens.
+    
+    Output: (1, original_seq_len + max_new_tokens)
+    """
     predicted_token_ids = token_ids
     for _ in range(max_new_tokens):
         logits = model.apply(params, predicted_token_ids[:, -context_length:], train=False)
-        probs = nn.softmax(logits[:, -1, :])
+        probs = nn.softmax(logits[:, -1, :])  # output: (1, vocab_size)
         new_token_ids = jnp.argmax(probs, axis=-1, keepdims=True)
         predicted_token_ids = jnp.concatenate([predicted_token_ids, new_token_ids], axis=1)
 

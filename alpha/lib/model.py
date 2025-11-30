@@ -1,6 +1,7 @@
 from flax import linen as nn
 import jax
 import jax.numpy as jnp
+import optax
 
 from . import transformer
 
@@ -38,6 +39,30 @@ class GPTModel(nn.Module):
         out = self.layer_norm(out)
         return self.output_proj(out)
     
+    def compute_loss(self, params, inputs, targets, dropout_rng=None, train=True):
+        """Compute cross-entropy loss for language modeling.
+        
+        Args:
+            params: Model parameters
+            inputs: Input token IDs [batch_size, seq_len]
+            targets: Target token IDs [batch_size, seq_len]
+            dropout_rng: Random key for dropout (only needed when train=True)
+            train: Whether in training mode (enables dropout)
+            
+        Returns:
+            Loss scalar value
+        """
+        if train:
+            logits = self.apply(params, inputs, train=True, rngs={'dropout': dropout_rng})
+        else:
+            logits = self.apply(params, inputs, train=False)
+        # Flatten batch and sequence dimensions
+        logits_flat = logits.reshape(-1, logits.shape[-1])
+        targets_flat = targets.reshape(-1)
+        # Compute cross-entropy loss
+        loss = optax.softmax_cross_entropy_with_integer_labels(logits_flat, targets_flat)
+        return jnp.mean(loss)
+    
     def count_trainable_parameters(self, params) -> tuple[int, float]:
         """Count trainable parameters excluding token_embed and output_proj.
         
@@ -58,3 +83,10 @@ class GPTModel(nn.Module):
                     total_bytes += x.nbytes
         size_mb = total_bytes / (1024 ** 2)
         return total, size_mb
+
+
+def create_model_params(rng, model, config) -> dict:
+    """Create and initialize model parameters."""
+    dummy_input = jnp.zeros((1, config["context_length"]), dtype=jnp.int32)
+    params = model.init(rng, dummy_input, train=False)
+    return params
