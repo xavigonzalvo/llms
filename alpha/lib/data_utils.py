@@ -4,26 +4,83 @@ import os
 import jax
 import jax.numpy as jnp
 import numpy as np
-from datasets import Dataset
+from datasets import Dataset, load_dataset
 from itertools import cycle
 
 
-def get_data():
-    """Load and return the dataset."""
-    # Get the directory where this file is located
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    data_path = os.path.join(current_dir, '../data/the-verdict.txt')
+def get_data(source="local", dataset_name=None, split="train", max_tokens=100000, text_field="text"):
+    """Load and return the dataset.
+    
+    Args:
+        source: Either "local" for local file or "huggingface" for HF datasets
+        dataset_name: Name of HuggingFace dataset (e.g., "wikipedia", "wikitext")
+        split: Dataset split to use (default: "train")
+        max_tokens: Approximate number of tokens to load (default: 100000)
+        text_field: Name of the text field in the dataset (default: "text")
+    
+    Returns:
+        Raw text string
+    """
+    if source == "local":
+        # Get the directory where this file is located
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        data_path = os.path.join(current_dir, '../data/the-verdict.txt')
 
-    with open(data_path, 'r', encoding="utf-8") as f:
-        raw_text = f.read()
-    print('Total number of characters', len(raw_text))
-    return raw_text
+        with open(data_path, 'r', encoding="utf-8") as f:
+            raw_text = f.read()
+        print('Total number of characters', len(raw_text))
+        return raw_text
+    
+    elif source == "huggingface":
+        if dataset_name is None:
+            raise ValueError("dataset_name must be provided when source='huggingface'")
+        
+        print(f"Loading HuggingFace dataset: {dataset_name} (split={split})")
+        
+        # Load dataset - streaming for large datasets like Wikipedia
+        if dataset_name == "wikipedia":
+            # Wikipedia requires configuration
+            ds = load_dataset("wikimedia/wikipedia", "20231101.en", split=split, streaming=True)
+        else:
+            ds = load_dataset(dataset_name, split=split, streaming=True)
+        
+        # Collect text until we reach approximately max_tokens
+        # Assuming ~4 chars per token as rough estimate
+        target_chars = max_tokens * 4
+        collected_text = []
+        total_chars = 0
+        
+        for example in ds:
+            text = example.get(text_field, "")
+            if text.strip():  # Skip empty texts
+                collected_text.append(text)
+                total_chars += len(text)
+                
+                if total_chars >= target_chars:
+                    break
+        
+        raw_text = "\n\n".join(collected_text)
+        print(f'Loaded {len(collected_text)} documents')
+        print(f'Total number of characters: {len(raw_text)}')
+        return raw_text
+    
+    else:
+        raise ValueError(f"Unknown source: {source}. Use 'local' or 'huggingface'")
 
 
 def get_dataset(text_data, tokenizer, train_ratio, max_length, batch_size, stride):
     split_idx = int(train_ratio * len(text_data))
     train_text = text_data[:split_idx]
     val_text = text_data[split_idx:]
+    
+    # Print token counts
+    total_tokens = len(tokenizer.encode(text_data))
+    train_tokens = len(tokenizer.encode(train_text))
+    val_tokens = len(tokenizer.encode(val_text))
+    print(f"Token counts:")
+    print(f"  Total tokens: {total_tokens:,}")
+    print(f"  Train tokens: {train_tokens:,}")
+    print(f"  Val tokens: {val_tokens:,}")
 
     def sliding_window_generator(text_source):
         full_token_ids = np.array(tokenizer.encode(text_source))

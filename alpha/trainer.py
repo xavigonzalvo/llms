@@ -99,6 +99,17 @@ def main():
                         help='Maximum sequence length (default: 32)')
     parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
                         help='Model name/config to use (default: gpt-124m-short-context)')
+    parser.add_argument('--data-source', type=str, default='local',
+                        choices=['local', 'huggingface'],
+                        help='Data source: local file or huggingface dataset (default: local)')
+    parser.add_argument('--dataset-name', type=str, default=None,
+                        help='HuggingFace dataset name (e.g., wikipedia, wikitext, openwebtext)')
+    parser.add_argument('--dataset-split', type=str, default='train',
+                        help='Dataset split to use (default: train)')
+    parser.add_argument('--max-tokens', type=int, default=100000,
+                        help='Max tokens to load from HuggingFace dataset (default: 100000)')
+    parser.add_argument('--text-field', type=str, default='text',
+                        help='Name of text field in HuggingFace dataset (default: text)')
     args = parser.parse_args()
     
     # Check devices
@@ -122,6 +133,11 @@ def main():
         'model_name': args.model_name,
         'checkpoint_dir': args.checkpoint_dir,
         'stride': model_config['context_length'],
+        'data_source': args.data_source,
+        'dataset_name': args.dataset_name,
+        'dataset_split': args.dataset_split,
+        'max_tokens': args.max_tokens,
+        'text_field': args.text_field,
     }
 
     print("\nConfiguration:")
@@ -132,7 +148,17 @@ def main():
 
     # Load dataset
     print("\nLoading dataset...")
-    text_data = data_utils.get_data()
+    if config['data_source'] == 'local':
+        text_data = data_utils.get_data(source='local')
+    else:
+        text_data = data_utils.get_data(
+            source='huggingface',
+            dataset_name=config['dataset_name'],
+            split=config['dataset_split'],
+            max_tokens=config['max_tokens'],
+            text_field=config['text_field']
+        )
+    
     (train_iter, val_iter, num_train_sequences) = data_utils.get_dataset(
         text_data, gpt_tokenizer, config['train_ratio'],
         config['max_length'], config['batch_size'],
