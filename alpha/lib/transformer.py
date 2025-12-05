@@ -1,6 +1,21 @@
 from flax import linen as nn
+import jax.numpy as jnp
 
 from . import attention
+
+
+def pytorch_linear_init(fan_in):
+    """Create initializers matching PyTorch's nn.Linear default initialization."""
+    import jax
+    bound = 1.0 / jnp.sqrt(fan_in)
+    
+    def shifted_kernel_init(key, shape, dtype=jnp.float32):
+        return jax.random.uniform(key, shape, dtype, minval=-bound, maxval=bound)
+    
+    def shifted_bias_init(key, shape, dtype=jnp.float32):
+        return jax.random.uniform(key, shape, dtype, minval=-bound, maxval=bound)
+    
+    return shifted_kernel_init, shifted_bias_init
 
 
 class FeedForward(nn.Module):
@@ -8,9 +23,12 @@ class FeedForward(nn.Module):
 
     @nn.compact
     def __call__(self, x):
-        x = nn.Dense(4 * self.hidden)(x)
+        fan_in = x.shape[-1]
+        kernel_init1, bias_init1 = pytorch_linear_init(fan_in)
+        x = nn.Dense(4 * self.hidden, kernel_init=kernel_init1, bias_init=bias_init1)(x)
         x = nn.gelu(x)
-        return nn.Dense(self.hidden)(x)
+        kernel_init2, bias_init2 = pytorch_linear_init(4 * self.hidden)
+        return nn.Dense(self.hidden, kernel_init=kernel_init2, bias_init=bias_init2)(x)
 
 
 class Transformer(nn.Module):
@@ -18,8 +36,8 @@ class Transformer(nn.Module):
 
     def setup(self):
         super().setup()
-        self.layer_norm1 = nn.LayerNorm()
-        self.layer_norm2 = nn.LayerNorm()
+        self.layer_norm1 = nn.LayerNorm(epsilon=1e-5)
+        self.layer_norm2 = nn.LayerNorm(epsilon=1e-5)
         mha_hidden_dim = self.config["emb_dim"] // self.config["num_heads"]
         self.mha =  attention.MultiHeadAttention(num_heads=self.config["num_heads"],
                                                  hidden=mha_hidden_dim,

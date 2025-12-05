@@ -46,7 +46,7 @@ def generate_and_print_sample(model, params, gpt_tokenizer, context_length,
     generated_text = tokenizer.token_ids_to_text(
         gpt_tokenizer, predicted_token_ids)
     print("\n--- Sample Generated Text ---")
-    print(generated_text)
+    print(generated_text.replace("\n", " "))
     print("-----------------------------\n")
 
 
@@ -57,8 +57,8 @@ def main():
                         help='Number of training steps (default: 8000)')
     parser.add_argument('--batch-size', type=int, default=2,
                         help='Batch size (default: 2)')
-    parser.add_argument('--learning-rate', type=float, default=0.0004,
-                        help='Initial learning rate (default: 0.004)')
+    parser.add_argument('--learning-rate', type=float, default=5e-4,
+                        help='Initial learning rate (default: 0.0005)')
     parser.add_argument('--weight-decay', type=float, default=0.1,
                         help='Weight decay for AdamW optimizer (default: 0.1)')
     parser.add_argument('--eval-every', type=int, default=200,
@@ -139,9 +139,46 @@ def main():
     #     decay_steps=config['train_steps'],
     #     end_value=config['learning_rate'] * 0.01  # Decay to 1% of peak
     # )
+    def decay_mask(trainable_params):
+        """Create mask for weight decay - True = apply decay, False = no decay.
+        
+        PyTorch AdamW by default excludes bias and layer norm parameters from decay.
+        We need to match this behavior by recursively traversing the param tree.
+        """
+        import jax
+        
+        def _make_mask(path, value):
+            # path is a tuple of keys leading to this parameter
+            path_str = '/'.join(str(p) for p in path)
+            
+            # Don't decay any biases (check if 'bias' appears anywhere in path)
+            if 'bias' in path_str:
+                return False
+            
+            # Don't decay layer norm scale parameters
+            if 'layer_norm' in path_str.lower() or 'layernorm' in path_str.lower():
+                return False
+            
+            # Don't decay embeddings (token_embed and pos_embed)
+            if 'embed' in path_str and 'embedding' in path_str:
+                return False
+            
+            # Apply decay to all other parameters (kernels/weights only)
+            return True
+        
+        # Use jax.tree_util to traverse the entire parameter tree
+        return jax.tree_util.tree_map_with_path(
+            lambda path, x: _make_mask(path, x),
+            trainable_params
+        )
+
+    # Extract only trainable parameters (exclude buffers like attention masks)
+    trainable_params = {'params': params['params']}
+    
     optimizer = optax.adamw(
-        learning_rate=config['learning_rate'], weight_decay=config['weight_decay'])
-    opt_state = optimizer.init(params)
+        learning_rate=config['learning_rate'], weight_decay=config['weight_decay'], eps=1e-8,
+        mask=decay_mask(trainable_params))
+    opt_state = optimizer.init(trainable_params)
 
     # Metrics storage
     metrics = {
@@ -167,10 +204,19 @@ def main():
         # Generate dropout key
         rng, dropout_rng = jax.random.split(rng)
         
-        # Training step
+        # Training step - compute loss and gradients
         train_loss, grads = jax.value_and_grad(lambda p: gpt_model.compute_loss(p, inputs, targets, dropout_rng))(params)
-        updates, opt_state = optimizer.update(grads, opt_state, params)
-        params = optax.apply_updates(params, updates)
+        
+        # Extract trainable gradients (exclude buffers)
+        trainable_grads = {'params': grads['params']}
+        trainable_params = {'params': params['params']}
+        
+        # Update only trainable parameters
+        updates, opt_state = optimizer.update(trainable_grads, opt_state, trainable_params)
+        updated_trainable = optax.apply_updates(trainable_params, updates)
+        
+        # Reconstruct full params dict with updated trainable params and unchanged buffers
+        params = {'params': updated_trainable['params'], 'buffers': params['buffers']}
         
         # Evaluation
         if step % config['eval_every'] == 0 or step == 1:

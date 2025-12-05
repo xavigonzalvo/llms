@@ -6,23 +6,51 @@ import optax
 from . import transformer
 
 
+def pytorch_linear_init(fan_in):
+    """Create initializers matching PyTorch's nn.Linear default initialization.
+    
+    PyTorch uses uniform initialization: U(-bound, bound) where bound = 1/sqrt(fan_in)
+    for both weights and biases.
+    
+    Returns:
+        tuple: (kernel_init, bias_init)
+    """
+    bound = 1.0 / jnp.sqrt(fan_in)
+    
+    # Create uniform distribution on [-bound, bound]
+    def shifted_kernel_init(key, shape, dtype=jnp.float32):
+        return jax.random.uniform(key, shape, dtype, minval=-bound, maxval=bound)
+    
+    def shifted_bias_init(key, shape, dtype=jnp.float32):
+        return jax.random.uniform(key, shape, dtype, minval=-bound, maxval=bound)
+    
+    return shifted_kernel_init, shifted_bias_init
+
+
 class GPTModel(nn.Module):
     config: dict
 
     def setup(self):
         super().setup()
+        # Use normal(stddev=1.0) to match PyTorch's nn.Embedding default initialization
         self.token_embed = nn.Embed(
             num_embeddings=self.config["vocab_size"],
-            features=self.config["emb_dim"])
+            features=self.config["emb_dim"],
+            embedding_init=nn.initializers.normal(stddev=1.0))
         self.pos_embed = nn.Embed(
             num_embeddings=self.config["context_length"],
-            features=self.config["emb_dim"])
+            features=self.config["emb_dim"],
+            embedding_init=nn.initializers.normal(stddev=1.0))
         self.transformers = [
             transformer.Transformer(self.config)
             for _ in range(self.config["num_layers"])]
         self.dropout = nn.Dropout(self.config["dropout_rate"])
-        self.layer_norm = nn.LayerNorm()
-        self.output_proj = nn.Dense(self.config["vocab_size"], use_bias=False)
+        self.layer_norm = nn.LayerNorm(epsilon=1e-5)
+        # Output projection with PyTorch-style initialization
+        fan_in = self.config["emb_dim"]
+        kernel_init, _ = pytorch_linear_init(fan_in)
+        self.output_proj = nn.Dense(self.config["vocab_size"], use_bias=False,
+                                    kernel_init=kernel_init)
     
     def __call__(self, x, train: bool):
         """Forward pass.
@@ -86,7 +114,11 @@ class GPTModel(nn.Module):
 
 
 def create_model_params(rng, model, config) -> dict:
-    """Create and initialize model parameters."""
+    """Create and initialize model parameters.
+    
+    Note: To match PyTorch initialization, use jax.random.PRNGKey(123)
+    as PyTorch uses torch.manual_seed(123) in the reference implementation.
+    """
     dummy_input = jnp.zeros((1, config["context_length"]), dtype=jnp.int32)
     params = model.init(rng, dummy_input, train=False)
     return params

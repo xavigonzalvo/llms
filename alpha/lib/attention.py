@@ -1,5 +1,22 @@
 from flax import linen as nn
+import jax
 import jax.numpy as jnp
+
+
+def pytorch_linear_init(fan_in):
+    """Create initializers matching PyTorch's nn.Linear default initialization.
+    
+    PyTorch uses uniform initialization: U(-bound, bound) where bound = 1/sqrt(fan_in)
+    """
+    bound = 1.0 / jnp.sqrt(fan_in)
+    
+    def shifted_kernel_init(key, shape, dtype=jnp.float32):
+        return jax.random.uniform(key, shape, dtype, minval=-bound, maxval=bound)
+    
+    def shifted_bias_init(key, shape, dtype=jnp.float32):
+        return jax.random.uniform(key, shape, dtype, minval=-bound, maxval=bound)
+    
+    return shifted_kernel_init, shifted_bias_init
 
 
 class CasualAttention(nn.Module):
@@ -13,10 +30,17 @@ class CasualAttention(nn.Module):
         mask = self.variable(
             "buffers", "mask", lambda: jnp.tril(jnp.ones((q.shape[1], q.shape[1]))))
 
+        # Get PyTorch-style initializers
+        fan_in = q.shape[-1]
+        kernel_init, bias_init = pytorch_linear_init(fan_in)
+        
         # dimensions: batch_size x seq_len x hidden
-        q_proj = nn.Dense(self.hidden, use_bias=self.use_bias)(q)
-        k_proj = nn.Dense(self.hidden, use_bias=self.use_bias)(k)
-        v_proj = nn.Dense(self.hidden, use_bias=self.use_bias)(v)
+        q_proj = nn.Dense(self.hidden, use_bias=self.use_bias, 
+                         kernel_init=kernel_init, bias_init=bias_init)(q)
+        k_proj = nn.Dense(self.hidden, use_bias=self.use_bias,
+                         kernel_init=kernel_init, bias_init=bias_init)(k)
+        v_proj = nn.Dense(self.hidden, use_bias=self.use_bias,
+                         kernel_init=kernel_init, bias_init=bias_init)(v)
         # (batch_size x seq_len x hidden) x (batch_size x hidden x seq_len)
         attention_scores = q_proj @ jnp.transpose(k_proj, axes=(0, 2, 1))
         d_k = k_proj.shape[-1]
@@ -57,9 +81,16 @@ class MultiHeadAttention(nn.Module):
         mask = self.variable(
             "buffers", "mask", lambda: jnp.tril(jnp.ones((seq_len, seq_len))))
 
-        q_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(q)
-        k_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(k)
-        v_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias)(v)
+        # Get PyTorch-style initializers
+        fan_in = q.shape[-1]
+        kernel_init, bias_init = pytorch_linear_init(fan_in)
+        
+        q_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias,
+                         kernel_init=kernel_init, bias_init=bias_init)(q)
+        k_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias,
+                         kernel_init=kernel_init, bias_init=bias_init)(k)
+        v_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias,
+                         kernel_init=kernel_init, bias_init=bias_init)(v)
 
         # projection dimensions: batch_size x seq_len x num_heads x hidden
         q_proj = jnp.reshape(q_proj, (batch_size, seq_len, self.num_heads, self.hidden))
@@ -82,7 +113,11 @@ class MultiHeadAttention(nn.Module):
         context_weights = jnp.transpose(attention_weights @ v_proj, axes=(0, 2, 1, 3)).reshape(
             batch_size, seq_len, self.num_heads * self.hidden)
 
-        if self.output_project:        
-            return nn.Dense(self.hidden * self.num_heads)(context_weights)
+        if self.output_project:
+            # Output projection uses same fan_in as context_weights
+            out_fan_in = self.num_heads * self.hidden
+            out_kernel_init, out_bias_init = pytorch_linear_init(out_fan_in)
+            return nn.Dense(self.hidden * self.num_heads, 
+                          kernel_init=out_kernel_init, bias_init=out_bias_init)(context_weights)
         else:
             return context_weights
