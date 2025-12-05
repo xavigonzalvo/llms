@@ -294,7 +294,7 @@ def main():
 
     # Save final checkpoint
     print("\nSaving final checkpoint...")
-    save_checkpoint(config['checkpoint_dir'], 'alexnet_final', state, metrics)
+    save_checkpoint(config['checkpoint_dir'], 'final', state, metrics)
     
     print("\n" + "="*60)
     print("All done! ✓")
