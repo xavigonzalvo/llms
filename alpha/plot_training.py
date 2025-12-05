@@ -16,52 +16,83 @@ def load_checkpoint_metrics(checkpoint_path):
 
 
 def collect_all_metrics(checkpoint_dir):
-  """Collect metrics from all checkpoints in directory."""
+  """Load metrics from the last checkpoint which contains all cumulative metrics."""
   checkpoint_dir = Path(checkpoint_dir)
-  checkpoint_files = sorted(checkpoint_dir.glob('checkpoint_*.pkl'))
 
-  all_steps = []
-  all_train_loss = []
-  all_val_loss = []
-
-  for cp_file in checkpoint_files:
-    # Skip final checkpoint as it has same name pattern
-    if 'final' in cp_file.name:
-      continue
-
+  # Check for final checkpoint first
+  final_checkpoint = checkpoint_dir / 'checkpoint_final.pkl'
+  if final_checkpoint.exists():
     try:
-      metrics, step = load_checkpoint_metrics(cp_file)
+      metrics, step = load_checkpoint_metrics(final_checkpoint)
       if metrics and 'steps' in metrics:
-        # Each checkpoint contains cumulative metrics up to that point
-        steps = metrics['steps']
-        train_loss = metrics['train_loss']
-        val_loss = metrics['val_loss']
-
-        # Use the checkpoint with most complete data
-        if len(steps) > len(all_steps):
-          all_steps = steps
-          all_train_loss = train_loss
-          all_val_loss = val_loss
-
+        print(f"Loaded metrics from {final_checkpoint.name}")
+        return metrics['steps'], metrics['train_loss'], metrics['val_loss']
     except Exception as e:
-      print(f"Warning: Could not load {cp_file.name}: {e}")
-      continue
+      print(f"Warning: Could not load {final_checkpoint.name}: {e}")
 
-  return all_steps, all_train_loss, all_val_loss
+  # Find all checkpoint files
+  checkpoint_files = list(checkpoint_dir.glob('checkpoint_*.pkl'))
+
+  if not checkpoint_files:
+    return [], [], []
+
+  # Sort by checkpoint number (extract number from checkpoint_XXXX.pkl)
+  def get_checkpoint_number(path):
+    try:
+      # Extract number from checkpoint_XXXX.pkl or checkpoint_final.pkl
+      name = path.stem  # Remove .pkl extension
+      if name == 'checkpoint_final':
+        return float('inf')  # Final should come last
+      number_part = name.split('_')[1]
+      return int(number_part)
+    except (IndexError, ValueError):
+      return -1
+
+  checkpoint_files.sort(key=get_checkpoint_number)
+  latest_checkpoint = checkpoint_files[-1]
+
+  try:
+    metrics, step = load_checkpoint_metrics(latest_checkpoint)
+    if metrics and 'steps' in metrics:
+      print(f"Loaded metrics from {latest_checkpoint.name}")
+      return metrics['steps'], metrics['train_loss'], metrics['val_loss']
+  except Exception as e:
+    print(f"Warning: Could not load {latest_checkpoint.name}: {e}")
+
+  return [], [], []
 
 
 def plot_training_curves(steps, train_loss, val_loss, save_path=None, show=True):
   """Plot training and validation loss curves."""
   fig, ax = plt.subplots(figsize=(10, 6))
 
-  ax.plot(steps, train_loss, label='Training Loss', linewidth=2, marker='o', markersize=4)
-  ax.plot(steps, val_loss, label='Validation Loss', linewidth=2, marker='s', markersize=4)
+  # Plot raw data with markers (lighter)
+  ax.plot(steps, train_loss, label='Training Loss', linewidth=1, marker='o',
+          markersize=3, alpha=0.3, color='tab:blue')
+  ax.plot(steps, val_loss, label='Validation Loss', linewidth=1, marker='s',
+          markersize=3, alpha=0.3, color='tab:orange')
+
+  # Compute and plot smoothed versions
+  if len(steps) > 1:
+    from scipy.ndimage import gaussian_filter1d
+    sigma = max(1, len(steps) // 20)  # Adaptive smoothing based on data length
+    train_smooth = gaussian_filter1d(train_loss, sigma=sigma)
+    val_smooth = gaussian_filter1d(val_loss, sigma=sigma)
+
+    ax.plot(steps, train_smooth, label='Training Loss (smooth)', linewidth=2.5,
+            color='tab:blue')
+    ax.plot(steps, val_smooth, label='Validation Loss (smooth)', linewidth=2.5,
+            color='tab:orange')
 
   ax.set_xlabel('Training Step', fontsize=12)
   ax.set_ylabel('Loss', fontsize=12)
   ax.set_title('Training Progress', fontsize=14, fontweight='bold')
   ax.legend(fontsize=11)
   ax.grid(True, alpha=0.3)
+
+  # Ensure x-axis shows full range
+  if len(steps) > 0:
+    ax.set_xlim(left=0, right=max(steps) * 1.02)
 
   # Add some statistics
   if len(val_loss) > 0:
