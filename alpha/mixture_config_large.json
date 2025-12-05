@@ -1,0 +1,20 @@
+{
+  "sources": [
+    {
+      "name": "wikipedia",
+      "dataset": "wikimedia/wikipedia",
+      "split": "train",
+      "text_field": "text",
+      "weight": 0.3,
+      "note": "Wikipedia articles - factual knowledge"
+    },
+    {
+      "name": "fineweb",
+      "dataset": "HuggingFaceFW/fineweb",
+      "split": "train",
+      "text_field": "text",
+      "weight": 0.2,
+      "note": "fineweb dataset - high quality web text"
+    }
+  ]
+}

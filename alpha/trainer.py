@@ -11,6 +11,7 @@ import optax
 from flax.training import train_state
 
 from lib import data_utils
+from lib import data_utils_mixture
 from lib import tokenizer
 from lib import model
 from lib import model_configs
@@ -138,6 +139,12 @@ def main():
                       help='Name of text field in HuggingFace dataset (default: text)')
   parser.add_argument('--resume-from', type=str, default=None,
                       help='Path to checkpoint file to resume training from (default: None)')
+  parser.add_argument('--mixture-config', type=str, default=None,
+                      help='Path to mixture config JSON file. If provided, trains on mixture of datasets (default: None)')
+  parser.add_argument('--mixture-seed', type=int, default=42,
+                      help='Random seed for mixture sampling (default: 42)')
+  parser.add_argument('--stats-every', type=int, default=2000,
+                      help='Print mixture statistics every N steps (default: 2000)')
   args = parser.parse_args()
 
   # Check devices
@@ -165,6 +172,9 @@ def main():
     'train_split': args.train_split,
     'text_field': args.text_field,
     'resume_from': args.resume_from,
+    'mixture_config': args.mixture_config,
+    'mixture_seed': args.mixture_seed,
+    'stats_every': args.stats_every,
   }
 
   print("\nConfiguration:")
@@ -176,27 +186,44 @@ def main():
   # Load dataset
   print("\nLoading dataset...")
 
-  # Determine if dataset is local or HuggingFace based on name
-  if config['dataset_name'] == 'the-verdict':
-    # Local file: the-verdict.txt
-    print("Loading training data from local file...")
-    train_data = data_utils.get_data(source='local')
-    train_iter = data_utils.get_dataset(
-      train_data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'],
-      train_ratio=config['train_ratio'], repeat=True)
-  else:
-    # HuggingFace dataset
-    print(f"Loading training data from HuggingFace dataset: {config['dataset_name']}...")
-    train_data = data_utils.get_data(
-      source='huggingface',
-      dataset_name=config['dataset_name'],
-      split=config['train_split'],
-      text_field=config['text_field']
+  # Check if using mixture mode
+  if config['mixture_config'] is not None:
+    # Mixture mode: train on multiple datasets
+    print(f"Using mixture mode with config: {config['mixture_config']}")
+    train_iter = data_utils_mixture.get_mixture_dataset(
+      config_path=config['mixture_config'],
+      tokenizer=gpt_tokenizer,
+      max_length=config['max_length'],
+      batch_size=config['batch_size'],
+      stride=config['stride'],
+      seed=config['mixture_seed']
     )
-    train_iter = data_utils.get_dataset(
-      train_data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'], repeat=True)
+  else:
+    # Single dataset mode (original behavior)
+    # Determine if dataset is local or HuggingFace based on name
+    if config['dataset_name'] == 'the-verdict':
+      # Local file: the-verdict.txt
+      print("Loading training data from local file...")
+      train_data = data_utils.get_data(source='local')
+      train_iter = data_utils.get_dataset(
+        train_data, gpt_tokenizer, config['max_length'],
+        config['batch_size'], config['stride'],
+        train_ratio=config['train_ratio'], repeat=True)
+    else:
+      # HuggingFace dataset
+      print(f"Loading training data from HuggingFace dataset: {config['dataset_name']}...")
+      train_data = data_utils.get_data(
+        source='huggingface',
+        dataset_name=config['dataset_name'],
+        split=config['train_split'],
+        text_field=config['text_field']
+      )
+      train_iter = data_utils.get_dataset(
+        train_data, gpt_tokenizer, config['max_length'],
+        config['batch_size'], config['stride'], repeat=True)
+
+    # Wrap iterators to convert to JAX arrays
+    train_iter = data_utils.ds_as_jax(train_iter)
 
   # Always use the-verdict.txt for validation
   print("Loading validation data from the-verdict.txt...")
@@ -204,9 +231,6 @@ def main():
   val_iter = data_utils.get_dataset(
     val_data, gpt_tokenizer, config['max_length'],
     config['batch_size'], config['stride'], repeat=False)
-
-  # Wrap iterators to convert to JAX arrays
-  train_iter = data_utils.ds_as_jax(train_iter)
 
   # Cache validation batches for efficient evaluation
   print("Caching validation batches...")
@@ -341,6 +365,10 @@ def main():
 
         print("Saving checkpoint...")
         save_checkpoint(config['checkpoint_dir'], step, state, metrics)
+
+    # Print mixture statistics periodically
+    if config['mixture_config'] is not None and step % config['stats_every'] == 0:
+      train_iter.print_stats()
 
   total_time = time.time() - start_time
 
