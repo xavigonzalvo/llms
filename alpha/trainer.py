@@ -16,6 +16,39 @@ from lib import model
 from lib import model_configs
 
 
+def load_validation_data(config):
+    """Load validation data with fallback to train split if validation doesn't exist.
+    
+    Args:
+        config: Configuration dict with dataset settings
+        
+    Returns:
+        Validation data dict suitable for get_dataset()
+    """
+    try:
+        return data_utils.get_data(
+            source='huggingface',
+            dataset_name=config['dataset_name'],
+            split=config['val_split'],
+            text_field=config['text_field']
+        )
+    except Exception:
+        print(f"  Validation split '{config['val_split']}' not found, using subset of train split instead")
+        # Fallback: use train split with take() to get a small validation set
+        from datasets import load_dataset
+        
+        if config['dataset_name'] == "wikipedia":
+            val_ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True)
+        elif config['dataset_name'] == "fineweb":
+            val_ds = load_dataset("HuggingFaceFW/fineweb", name="CC-MAIN-2024-10", split="train", streaming=True)
+        else:
+            val_ds = load_dataset(config['dataset_name'], split="train", streaming=True)
+        
+        # Take small subset for validation (e.g., first 1000 documents)
+        val_ds = val_ds.take(1000)
+        return {"type": "streaming", "dataset": val_ds, "text_field": config['text_field']}
+
+
 def save_checkpoint(checkpoint_dir, step, state, metrics):
     """Save training checkpoint"""
     checkpoint_dir = Path(checkpoint_dir)
@@ -35,6 +68,27 @@ def save_checkpoint(checkpoint_dir, step, state, metrics):
         pickle.dump(checkpoint, f)
     
     print(f"  Saved checkpoint to {checkpoint_path}")
+
+
+def load_checkpoint(checkpoint_path):
+    """Load training checkpoint from file.
+    
+    Args:
+        checkpoint_path: Path to the checkpoint file
+        
+    Returns:
+        Tuple of (step, params, metrics) from the checkpoint
+    """
+    checkpoint_path = Path(checkpoint_path)
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    
+    print(f"Loading checkpoint from {checkpoint_path}...")
+    with open(checkpoint_path, 'rb') as f:
+        checkpoint = pickle.load(f)
+    
+    print(f"  Loaded checkpoint from step {checkpoint['step']}")
+    return checkpoint['step'], checkpoint['params'], checkpoint['metrics']
 
 
 def create_train_state(rng, gpt_model, model_config, optimizer):
@@ -93,8 +147,8 @@ def main():
                         help='Directory to save checkpoints (default: ./checkpoints)')
     parser.add_argument('--warmup-steps', type=int, default=800,
                         help='Number of warmup steps for learning rate schedule (default: 800)')
-    parser.add_argument('--train_ratio', type=float, default=0.9,
-                        help='Ratio of training data (default: 0.9)')
+    parser.add_argument('--train-ratio', type=float, default=0.9,
+                        help='Train/val split ratio for local files only (default: 0.9)')
     parser.add_argument('--max-length', type=int, default=32,
                         help='Maximum sequence length (default: 32)')
     parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
@@ -104,12 +158,14 @@ def main():
                         help='Data source: local file or huggingface dataset (default: local)')
     parser.add_argument('--dataset-name', type=str, default=None,
                         help='HuggingFace dataset name (e.g., wikipedia, wikitext, openwebtext)')
-    parser.add_argument('--dataset-split', type=str, default='train',
-                        help='Dataset split to use (default: train)')
-    parser.add_argument('--max-tokens', type=int, default=100000,
-                        help='Max tokens to load from HuggingFace dataset (default: 100000)')
+    parser.add_argument('--train-split', type=str, default='train',
+                        help='Training dataset split (default: train)')
+    parser.add_argument('--val-split', type=str, default='validation',
+                        help='Validation dataset split (default: validation)')
     parser.add_argument('--text-field', type=str, default='text',
                         help='Name of text field in HuggingFace dataset (default: text)')
+    parser.add_argument('--resume-from', type=str, default=None,
+                        help='Path to checkpoint file to resume training from (default: None)')
     args = parser.parse_args()
     
     # Check devices
@@ -135,9 +191,10 @@ def main():
         'stride': model_config['context_length'],
         'data_source': args.data_source,
         'dataset_name': args.dataset_name,
-        'dataset_split': args.dataset_split,
-        'max_tokens': args.max_tokens,
+        'train_split': args.train_split,
+        'val_split': args.val_split,
         'text_field': args.text_field,
+        'resume_from': args.resume_from,
     }
 
     print("\nConfiguration:")
@@ -148,21 +205,40 @@ def main():
 
     # Load dataset
     print("\nLoading dataset...")
+    
     if config['data_source'] == 'local':
-        text_data = data_utils.get_data(source='local')
+        # For local files, load once and use train_ratio for split
+        print("Loading training data...")
+        train_data = data_utils.get_data(source='local')
+        train_iter = data_utils.get_dataset(
+            train_data, gpt_tokenizer, config['max_length'], 
+            config['batch_size'], config['stride'],
+            train_ratio=config['train_ratio'], repeat=True)
+        
+        print("Loading validation data...")
+        val_data = data_utils.get_data(source='local')
+        val_iter = data_utils.get_dataset(
+            val_data, gpt_tokenizer, config['max_length'],
+            config['batch_size'], config['stride'],
+            train_ratio=0.1, repeat=False)  # Use last 10% for validation
     else:
-        text_data = data_utils.get_data(
+        # For HuggingFace, load separate train and validation splits
+        print("Loading training data...")
+        train_data = data_utils.get_data(
             source='huggingface',
             dataset_name=config['dataset_name'],
-            split=config['dataset_split'],
-            max_tokens=config['max_tokens'],
+            split=config['train_split'],
             text_field=config['text_field']
         )
-    
-    (train_iter, val_iter, num_train_sequences) = data_utils.get_dataset(
-        text_data, gpt_tokenizer, config['train_ratio'],
-        config['max_length'], config['batch_size'],
-        config['stride'])
+        train_iter = data_utils.get_dataset(
+            train_data, gpt_tokenizer, config['max_length'],
+            config['batch_size'], config['stride'], repeat=True)
+        
+        print("Loading validation data...")
+        val_data = load_validation_data(config)
+        val_iter = data_utils.get_dataset(
+            val_data, gpt_tokenizer, config['max_length'],
+            config['batch_size'], config['stride'], repeat=False)
     
     # Wrap iterators to convert to JAX arrays
     train_iter = data_utils.ds_as_jax(train_iter)
@@ -220,8 +296,31 @@ def main():
         eps=1e-8,
         mask=decay_mask)
     
-    # Create training state
-    state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
+    # Create training state (or load from checkpoint)
+    if config['resume_from'] is not None:
+        # Load checkpoint
+        checkpoint_step, checkpoint_params, checkpoint_metrics = load_checkpoint(config['resume_from'])
+        
+        # Create state from checkpoint
+        state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
+        state = state.replace(step=checkpoint_step, params=checkpoint_params)
+        
+        # Restore metrics
+        metrics = checkpoint_metrics
+        start_step = checkpoint_step
+        
+        print(f"Resuming from step {start_step}")
+    else:
+        # Create fresh training state
+        state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
+        start_step = 0
+        
+        # Initialize metrics storage
+        metrics = {
+            'steps': [],
+            'train_loss': [],
+            'val_loss': []
+        }
     
     # Count parameters
     full_params = {'params': state.params, 'buffers': buffers}
@@ -240,21 +339,15 @@ def main():
         temperature=1.0
     )
 
-    # Metrics storage
-    metrics = {
-        'steps': [],
-        'train_loss': [],
-        'val_loss': []
-    }
     # Training loop
     print("\n" + "-"*60)
     print("Starting training...")
     print("-"*60)
     
     start_time = time.time()
-    best_loss = float('inf')
+    best_loss = float('inf') if not metrics['val_loss'] else min(metrics['val_loss'])
     
-    step = 0
+    step = start_step
     for inputs, targets in train_iter:
         step += 1
         if step > config['train_steps']:
