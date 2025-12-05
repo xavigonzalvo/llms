@@ -8,6 +8,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import optax
+from flax.training import train_state
 
 from lib import data_utils
 from lib import tokenizer
@@ -15,14 +16,14 @@ from lib import model
 from lib import model_configs
 
 
-def save_checkpoint(checkpoint_dir, step, params, metrics):
+def save_checkpoint(checkpoint_dir, step, state, metrics):
     """Save training checkpoint"""
     checkpoint_dir = Path(checkpoint_dir)
     checkpoint_dir.mkdir(exist_ok=True)
     
     checkpoint = {
-        'step': step,
-        'params': params,
+        'step': state.step,
+        'params': state.params,
         'metrics': metrics
     }
     
@@ -36,18 +37,41 @@ def save_checkpoint(checkpoint_dir, step, params, metrics):
     print(f"  Saved checkpoint to {checkpoint_path}")
 
 
-def generate_and_print_sample(model, params, gpt_tokenizer, context_length,
-                              start_context="Every effort moves you"):
-    """Generate and print sample text from the model."""
-    max_new_tokens = 50
-    token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, start_context)
-    predicted_token_ids = tokenizer.generate_text_simple(
-        model, params, token_ids, max_new_tokens, context_length)
-    generated_text = tokenizer.token_ids_to_text(
-        gpt_tokenizer, predicted_token_ids)
-    print("\n--- Sample Generated Text ---")
-    print(generated_text.replace("\n", " "))
-    print("-----------------------------\n")
+def create_train_state(rng, gpt_model, model_config, optimizer):
+    """Create initial training state with parameters and optimizer."""
+    params = model.create_model_params(rng, gpt_model, model_config)
+    
+    # TrainState expects only trainable params, we'll handle buffers separately
+    trainable_params = params['params']
+    
+    return train_state.TrainState.create(
+        apply_fn=gpt_model.apply,
+        params=trainable_params,
+        tx=optimizer
+    ), params['buffers']
+
+
+def create_train_step(gpt_model):
+    """Create JIT-compiled training step with static arguments."""
+    @jax.jit
+    def train_step(state, buffers, inputs, targets, rng):
+        def loss_fn(trainable_params):
+            params_with_buffers = {'params': trainable_params, 'buffers': buffers}
+            return gpt_model.compute_loss(params_with_buffers, inputs, targets, rng, train=True)
+        
+        loss, grads = jax.value_and_grad(loss_fn)(state.params)
+        state = state.apply_gradients(grads=grads)
+        return state, loss
+    return train_step
+
+
+def create_eval_step(gpt_model):
+    """Create non-JIT evaluation step to handle variable batch sizes."""
+    def eval_step(trainable_params, buffers, inputs, targets):
+        full_params = {'params': trainable_params, 'buffers': buffers}
+        loss = gpt_model.compute_loss(full_params, inputs, targets, train=False)
+        return loss
+    return eval_step
 
 
 def main():
@@ -116,7 +140,6 @@ def main():
     
     # Convert TF datasets to JAX iterators
     train_iter = data_utils.ds_as_jax(train_ds)
-    val_iter = data_utils.ds_as_jax(val_ds)
     
     # Initialize model
     rng = jax.random.PRNGKey(42)
@@ -124,29 +147,14 @@ def main():
     
     print("\nInitializing model...")
     gpt_model = model.GPTModel(model_config)
-    params = model.create_model_params(init_rng, gpt_model, model_config)
-
-    # Count parameters
-    num_params, _ = gpt_model.count_trainable_parameters(params)
-    print(f"Model parameters: {num_params:,}")
-
-    # # Create optimizer with cosine decay schedule and warmup
-    # print(f"Using cosine learning rate schedule with {config['warmup_steps']} warmup steps")
-    # schedule = optax.warmup_cosine_decay_schedule(
-    #     init_value=0.0,
-    #     peak_value=config['learning_rate'],
-    #     warmup_steps=config['warmup_steps'],
-    #     decay_steps=config['train_steps'],
-    #     end_value=config['learning_rate'] * 0.01  # Decay to 1% of peak
-    # )
+    
+    # Create decay mask function for optimizer
     def decay_mask(trainable_params):
         """Create mask for weight decay - True = apply decay, False = no decay.
         
         PyTorch AdamW by default excludes bias and layer norm parameters from decay.
         We need to match this behavior by recursively traversing the param tree.
         """
-        import jax
-        
         def _make_mask(path, value):
             # path is a tuple of keys leading to this parameter
             path_str = '/'.join(str(p) for p in path)
@@ -171,14 +179,25 @@ def main():
             lambda path, x: _make_mask(path, x),
             trainable_params
         )
-
-    # Extract only trainable parameters (exclude buffers like attention masks)
-    trainable_params = {'params': params['params']}
     
+    # Create optimizer with weight decay mask
     optimizer = optax.adamw(
-        learning_rate=config['learning_rate'], weight_decay=config['weight_decay'], eps=1e-8,
-        mask=decay_mask(trainable_params))
-    opt_state = optimizer.init(trainable_params)
+        learning_rate=config['learning_rate'], 
+        weight_decay=config['weight_decay'], 
+        eps=1e-8,
+        mask=decay_mask)
+    
+    # Create training state
+    state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
+    
+    # Count parameters
+    full_params = {'params': state.params, 'buffers': buffers}
+    num_params, _ = gpt_model.count_trainable_parameters(full_params)
+    print(f"Model parameters: {num_params:,}")
+
+    # Create training and evaluation step functions.
+    train_step = create_train_step(gpt_model)
+    eval_step = create_eval_step(gpt_model)
 
     # Metrics storage
     metrics = {
@@ -204,19 +223,8 @@ def main():
         # Generate dropout key
         rng, dropout_rng = jax.random.split(rng)
         
-        # Training step - compute loss and gradients
-        train_loss, grads = jax.value_and_grad(lambda p: gpt_model.compute_loss(p, inputs, targets, dropout_rng))(params)
-        
-        # Extract trainable gradients (exclude buffers)
-        trainable_grads = {'params': grads['params']}
-        trainable_params = {'params': params['params']}
-        
-        # Update only trainable parameters
-        updates, opt_state = optimizer.update(trainable_grads, opt_state, trainable_params)
-        updated_trainable = optax.apply_updates(trainable_params, updates)
-        
-        # Reconstruct full params dict with updated trainable params and unchanged buffers
-        params = {'params': updated_trainable['params'], 'buffers': params['buffers']}
+        # Training step using TrainState
+        state, train_loss = train_step(state, buffers, inputs, targets, dropout_rng)
         
         # Evaluation
         if step % config['eval_every'] == 0 or step == 1:
@@ -224,7 +232,7 @@ def main():
             val_losses = []
             val_iter_eval = data_utils.ds_as_jax(val_ds)
             for val_inputs, val_targets in val_iter_eval:
-                val_loss = gpt_model.compute_loss(params, val_inputs, val_targets, train=False)
+                val_loss = eval_step(state.params, buffers, val_inputs, val_targets)
                 val_losses.append(float(val_loss))
             
             val_loss = jnp.mean(jnp.array(val_losses))
@@ -249,11 +257,20 @@ def main():
             
             # Save checkpoint
             if step % config['checkpoint_every'] == 0:
-                generate_and_print_sample(
-                    gpt_model, params, gpt_tokenizer,
-                    model_config['context_length'])
+                rng, gen_rng = jax.random.split(rng)
+                # Generate sample text
+                full_params = {'params': state.params, 'buffers': buffers}
+                token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, "Every effort moves you")
+                predicted_token_ids = tokenizer.generate_text_simple(
+                    gpt_model, full_params, token_ids, 
+                    max_new_tokens=15, context_length=model_config['context_length'])
+                generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
+                print("\n--- Sample Generated Text ---")
+                print(generated_text)
+                print("-----------------------------\n")
+                
                 print("Saving checkpoint...")
-                save_checkpoint(config['checkpoint_dir'], step, params, metrics)
+                save_checkpoint(config['checkpoint_dir'], step, state, metrics)
     
     total_time = time.time() - start_time
     
@@ -267,7 +284,7 @@ def main():
 
     # Save final checkpoint
     print("\nSaving final checkpoint...")
-    save_checkpoint(config['checkpoint_dir'], 'alexnet_final', params, metrics)
+    save_checkpoint(config['checkpoint_dir'], 'alexnet_final', state, metrics)
     
     print("\n" + "="*60)
     print("All done! ✓")

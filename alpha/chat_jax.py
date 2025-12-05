@@ -7,7 +7,6 @@ import argparse
 from pathlib import Path
 import jax
 import jax.numpy as jnp
-from flax import linen as nn
 
 from lib import tokenizer
 from lib import model
@@ -15,10 +14,27 @@ from lib import model_configs
 
 
 def load_checkpoint(checkpoint_path):
-    """Load a training checkpoint."""
+    """Load a training checkpoint.
+    
+    Returns params dict with both trainable params and buffers.
+    """
     with open(checkpoint_path, 'rb') as f:
         checkpoint = pickle.load(f)
-    return checkpoint
+    
+    # Check if this is a TrainState-based checkpoint
+    params = checkpoint['params']
+    
+    # If params is just the trainable params (from TrainState),
+    # we need to reconstruct the full params dict
+    if 'buffers' not in params and 'params' in params:
+        # Old format: params = {'params': {...}, 'buffers': {...}}
+        full_params = params
+    else:
+        # New format: checkpoint['params'] is just trainable params from TrainState.params
+        # We don't have buffers saved, so we'll need to regenerate them
+        full_params = {'params': params, 'buffers': None}
+    
+    return checkpoint, full_params
 
 
 def generate_text_with_temperature(model_instance, params, token_ids, 
@@ -28,7 +44,7 @@ def generate_text_with_temperature(model_instance, params, token_ids,
     
     Args:
         model_instance: The GPT model instance
-        params: Model parameters
+        params: Model parameters dict with 'params' and 'buffers'
         token_ids: Starting token IDs (batch_size=1, seq_len)
         max_new_tokens: Number of tokens to generate
         context_length: Maximum context length
@@ -60,7 +76,6 @@ def generate_text_with_temperature(model_instance, params, token_ids,
             logits = logits + mask
         
         # Sample from distribution
-        probs = nn.softmax(logits, axis=-1)
         rng, sample_rng = jax.random.split(rng)
         new_token_ids = jax.random.categorical(sample_rng, logits, axis=-1)
         new_token_ids = jnp.expand_dims(new_token_ids, axis=-1)
@@ -184,8 +199,7 @@ def main():
         return
     
     print(f"\nLoading checkpoint from {checkpoint_path}...")
-    checkpoint = load_checkpoint(checkpoint_path)
-    params = checkpoint['params']
+    checkpoint, params = load_checkpoint(checkpoint_path)
     step = checkpoint.get('step', 'unknown')
     
     print(f"Checkpoint loaded (step: {step})")
@@ -196,6 +210,14 @@ def main():
     # Initialize model
     print(f"Initializing {args.model_name}...")
     gpt_model = model.GPTModel(model_config)
+    
+    # If buffers are missing, regenerate them
+    if params['buffers'] is None:
+        print("Regenerating attention mask buffers...")
+        rng = jax.random.PRNGKey(0)
+        full_params = model.create_model_params(rng, gpt_model, model_config)
+        # Replace trainable params with loaded ones, keep generated buffers
+        params = {'params': params['params'], 'buffers': full_params['buffers']}
     
     # Get tokenizer
     gpt_tokenizer = tokenizer.get_tokenizer()
