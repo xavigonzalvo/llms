@@ -198,6 +198,14 @@ def main():
     # Create training and evaluation step functions.
     train_step = create_train_step(gpt_model)
     eval_step = create_eval_step(gpt_model)
+    
+    # Create JIT-compiled generator for text generation
+    generate_fn = tokenizer.build_generator(
+        gpt_model, 
+        max_new_tokens=15, 
+        context_length=model_config['context_length'],
+        temperature=1.0
+    )
 
     # Metrics storage
     metrics = {
@@ -205,7 +213,6 @@ def main():
         'train_loss': [],
         'val_loss': []
     }
-    
     # Training loop
     print("\n" + "-"*60)
     print("Starting training...")
@@ -259,11 +266,8 @@ def main():
             if step % config['checkpoint_every'] == 0:
                 rng, gen_rng = jax.random.split(rng)
                 # Generate sample text
-                full_params = {'params': state.params, 'buffers': buffers}
                 token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, "Every effort moves you")
-                predicted_token_ids = tokenizer.generate_text_simple(
-                    gpt_model, full_params, token_ids, 
-                    max_new_tokens=15, context_length=model_config['context_length'])
+                predicted_token_ids = generate_fn(state.params, buffers, token_ids, gen_rng)
                 generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
                 print("\n--- Sample Generated Text ---")
                 print(generated_text)

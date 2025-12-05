@@ -37,52 +37,24 @@ def load_checkpoint(checkpoint_path):
     return checkpoint, full_params
 
 
-def generate_text_with_temperature(model_instance, params, token_ids, 
-                                   max_new_tokens, context_length,
-                                   temperature=1.0, top_k=None):
-    """Generate text with temperature and optional top-k sampling.
+def create_generator(model_instance, context_length, max_new_tokens, temperature):
+    """Create a JIT-compiled generator function.
     
     Args:
         model_instance: The GPT model instance
-        params: Model parameters dict with 'params' and 'buffers'
-        token_ids: Starting token IDs (batch_size=1, seq_len)
-        max_new_tokens: Number of tokens to generate
         context_length: Maximum context length
+        max_new_tokens: Number of tokens to generate
         temperature: Sampling temperature (lower = more deterministic)
-        top_k: If set, only sample from top k tokens
         
     Returns:
-        Generated token IDs
+        JIT-compiled generator function
     """
-    predicted_token_ids = token_ids
-    rng = jax.random.PRNGKey(42)
-    
-    for _ in range(max_new_tokens):
-        # Get logits for last position
-        logits = model_instance.apply(params, predicted_token_ids[:, -context_length:], train=False)
-        logits = logits[:, -1, :]  # (1, vocab_size)
-        
-        # Apply temperature
-        if temperature != 1.0:
-            logits = logits / temperature
-        
-        # Apply top-k filtering if requested
-        if top_k is not None:
-            # Get top k logits and their indices
-            top_logits, top_indices = jax.lax.top_k(logits[0], top_k)
-            # Create mask for top-k
-            mask = jnp.full(logits.shape[-1], float('-inf'))
-            mask = mask.at[top_indices].set(0.0)
-            logits = logits + mask
-        
-        # Sample from distribution
-        rng, sample_rng = jax.random.split(rng)
-        new_token_ids = jax.random.categorical(sample_rng, logits, axis=-1)
-        new_token_ids = jnp.expand_dims(new_token_ids, axis=-1)
-        
-        predicted_token_ids = jnp.concatenate([predicted_token_ids, new_token_ids], axis=1)
-    
-    return predicted_token_ids
+    return tokenizer.build_generator(
+        model_instance, 
+        max_new_tokens=max_new_tokens,
+        context_length=context_length,
+        temperature=temperature
+    )
 
 
 def chat_loop(model_instance, params, gpt_tokenizer, config, 
@@ -96,19 +68,20 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
     print(f"Model: {config.get('model_name', 'unknown')}")
     print(f"Context length: {context_length}")
     print(f"Temperature: {temperature}")
-    print(f"Top-k: {top_k}")
     print(f"Max tokens: {max_tokens}")
     print("\nType your prompt and press Enter to generate text.")
     print("Commands:")
     print("  /temp <value>  - Set temperature (e.g., /temp 0.8)")
-    print("  /topk <value>  - Set top-k (e.g., /topk 40)")
     print("  /tokens <value> - Set max tokens (e.g., /tokens 150)")
     print("  /quit or /exit - Exit the chat")
     print("="*60 + "\n")
     
     current_temp = temperature
-    current_topk = top_k
     current_max_tokens = max_tokens
+    
+    # Create initial generator
+    generator = create_generator(model_instance, context_length, current_max_tokens, current_temp)
+    rng = jax.random.PRNGKey(42)
     
     while True:
         try:
@@ -128,20 +101,17 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
                 elif cmd == '/temp' and len(parts) == 2:
                     try:
                         current_temp = float(parts[1])
+                        # Recreate generator with new temperature
+                        generator = create_generator(model_instance, context_length, current_max_tokens, current_temp)
                         print(f"Temperature set to {current_temp}")
                     except ValueError:
                         print("Invalid temperature value")
                     continue
-                elif cmd == '/topk' and len(parts) == 2:
-                    try:
-                        current_topk = int(parts[1])
-                        print(f"Top-k set to {current_topk}")
-                    except ValueError:
-                        print("Invalid top-k value")
-                    continue
                 elif cmd == '/tokens' and len(parts) == 2:
                     try:
                         current_max_tokens = int(parts[1])
+                        # Recreate generator with new max_tokens
+                        generator = create_generator(model_instance, context_length, current_max_tokens, current_temp)
                         print(f"Max tokens set to {current_max_tokens}")
                     except ValueError:
                         print("Invalid max tokens value")
@@ -154,10 +124,8 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
             token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, user_input)
             
             print("\nGenerating", end="", flush=True)
-            predicted_token_ids = generate_text_with_temperature(
-                model_instance, params, token_ids, 
-                current_max_tokens, context_length,
-                temperature=current_temp, top_k=current_topk)
+            rng, gen_rng = jax.random.split(rng)
+            predicted_token_ids = generator(params['params'], params['buffers'], token_ids, gen_rng)
             
             generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
             
@@ -180,8 +148,6 @@ def main():
                        help='Model configuration name (default: gpt-124m-short-context)')
     parser.add_argument('--temperature', type=float, default=0.7,
                        help='Sampling temperature (default: 0.7)')
-    parser.add_argument('--top-k', type=int, default=50,
-                       help='Top-k sampling (default: 50)')
     parser.add_argument('--max-tokens', type=int, default=100,
                        help='Maximum tokens to generate (default: 100)')
     args = parser.parse_args()
@@ -233,8 +199,7 @@ def main():
     
     # Start chat loop
     chat_loop(gpt_model, params, gpt_tokenizer, model_config,
-              temperature=args.temperature, 
-              top_k=args.top_k,
+              temperature=args.temperature,
               max_tokens=args.max_tokens)
 
 
