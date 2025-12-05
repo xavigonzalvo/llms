@@ -14,39 +14,16 @@ from lib import data_utils
 from lib import tokenizer
 from lib import model
 from lib import model_configs
+from lib import mask_utils
 
 
-def load_validation_data(config):
-  """Load validation data with fallback to train split if validation doesn't exist.
-
-  Args:
-    config: Configuration dict with dataset settings
+def load_validation_data():
+  """Load validation data from the-verdict.txt file.
 
   Returns:
     Validation data dict suitable for get_dataset()
   """
-  try:
-    return data_utils.get_data(
-      source='huggingface',
-      dataset_name=config['dataset_name'],
-      split=config['val_split'],
-      text_field=config['text_field']
-    )
-  except Exception:
-    print(f"  Validation split '{config['val_split']}' not found, using subset of train split instead")
-    # Fallback: use train split with take() to get a small validation set
-    from datasets import load_dataset
-
-    if config['dataset_name'] == "wikipedia":
-      val_ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True)
-    elif config['dataset_name'] == "fineweb":
-      val_ds = load_dataset("HuggingFaceFW/fineweb", name="CC-MAIN-2024-10", split="train", streaming=True)
-    else:
-      val_ds = load_dataset(config['dataset_name'], split="train", streaming=True)
-
-    # Take small subset for validation (e.g., first 1000 documents)
-    val_ds = val_ds.take(1000)
-    return {"type": "streaming", "dataset": val_ds, "text_field": config['text_field']}
+  return data_utils.get_data(source='local')
 
 
 def save_checkpoint(checkpoint_dir, step, state, metrics):
@@ -132,40 +109,35 @@ def main():
   # Parse command line arguments
   parser = argparse.ArgumentParser(description='Train LLM with JAX')
   parser.add_argument('--train-steps', type=int, default=8000,
-            help='Number of training steps (default: 8000)')
+                      help='Number of training steps (default: 8000)')
   parser.add_argument('--batch-size', type=int, default=2,
-            help='Batch size (default: 2)')
+                      help='Batch size (default: 2)')
   parser.add_argument('--learning-rate', type=float, default=5e-4,
-            help='Initial learning rate (default: 0.0005)')
+                      help='Initial learning rate (default: 0.0005)')
   parser.add_argument('--weight-decay', type=float, default=0.1,
-            help='Weight decay for AdamW optimizer (default: 0.1)')
+                      help='Weight decay for AdamW optimizer (default: 0.1)')
   parser.add_argument('--eval-every', type=int, default=200,
-            help='Evaluate every N steps (default: 200)')
+                      help='Evaluate every N steps (default: 200)')
   parser.add_argument('--checkpoint-every', type=int, default=1000,
-            help='Save checkpoint every N steps (default: 1000)')
+                      help='Save checkpoint every N steps (default: 1000)')
   parser.add_argument('--checkpoint-dir', type=str, default='./checkpoints',
-            help='Directory to save checkpoints (default: ./checkpoints)')
+                      help='Directory to save checkpoints (default: ./checkpoints)')
   parser.add_argument('--warmup-steps', type=int, default=800,
-            help='Number of warmup steps for learning rate schedule (default: 800)')
+                      help='Number of warmup steps for learning rate schedule (default: 800)')
   parser.add_argument('--train-ratio', type=float, default=0.9,
-            help='Train/val split ratio for local files only (default: 0.9)')
+                      help='Train/val split ratio for local files only (default: 0.9)')
   parser.add_argument('--max-length', type=int, default=32,
-            help='Maximum sequence length (default: 32)')
+                      help='Maximum sequence length (default: 32)')
   parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
-            help='Model name/config to use (default: gpt-124m-short-context)')
-  parser.add_argument('--data-source', type=str, default='local',
-            choices=['local', 'huggingface'],
-            help='Data source: local file or huggingface dataset (default: local)')
-  parser.add_argument('--dataset-name', type=str, default=None,
-            help='HuggingFace dataset name (e.g., wikipedia, wikitext, openwebtext)')
+                      help='Model name/config to use (default: gpt-124m-short-context)')
+  parser.add_argument('--dataset-name', type=str, default='the-verdict',
+                      help='Dataset name: "the-verdict" for local file, or HuggingFace dataset name (e.g., wikipedia, wikitext, openwebtext) (default: the-verdict)')
   parser.add_argument('--train-split', type=str, default='train',
-            help='Training dataset split (default: train)')
-  parser.add_argument('--val-split', type=str, default='validation',
-            help='Validation dataset split (default: validation)')
+                      help='Training dataset split (default: train)')
   parser.add_argument('--text-field', type=str, default='text',
-            help='Name of text field in HuggingFace dataset (default: text)')
+                      help='Name of text field in HuggingFace dataset (default: text)')
   parser.add_argument('--resume-from', type=str, default=None,
-            help='Path to checkpoint file to resume training from (default: None)')
+                      help='Path to checkpoint file to resume training from (default: None)')
   args = parser.parse_args()
 
   # Check devices
@@ -189,10 +161,8 @@ def main():
     'model_name': args.model_name,
     'checkpoint_dir': args.checkpoint_dir,
     'stride': model_config['context_length'],
-    'data_source': args.data_source,
     'dataset_name': args.dataset_name,
     'train_split': args.train_split,
-    'val_split': args.val_split,
     'text_field': args.text_field,
     'resume_from': args.resume_from,
   }
@@ -206,24 +176,18 @@ def main():
   # Load dataset
   print("\nLoading dataset...")
 
-  if config['data_source'] == 'local':
-    # For local files, load once and use train_ratio for split
-    print("Loading training data...")
+  # Determine if dataset is local or HuggingFace based on name
+  if config['dataset_name'] == 'the-verdict':
+    # Local file: the-verdict.txt
+    print("Loading training data from local file...")
     train_data = data_utils.get_data(source='local')
     train_iter = data_utils.get_dataset(
       train_data, gpt_tokenizer, config['max_length'],
       config['batch_size'], config['stride'],
       train_ratio=config['train_ratio'], repeat=True)
-
-    print("Loading validation data...")
-    val_data = data_utils.get_data(source='local')
-    val_iter = data_utils.get_dataset(
-      val_data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'],
-      train_ratio=0.1, repeat=False)  # Use last 10% for validation
   else:
-    # For HuggingFace, load separate train and validation splits
-    print("Loading training data...")
+    # HuggingFace dataset
+    print(f"Loading training data from HuggingFace dataset: {config['dataset_name']}...")
     train_data = data_utils.get_data(
       source='huggingface',
       dataset_name=config['dataset_name'],
@@ -234,11 +198,12 @@ def main():
       train_data, gpt_tokenizer, config['max_length'],
       config['batch_size'], config['stride'], repeat=True)
 
-    print("Loading validation data...")
-    val_data = load_validation_data(config)
-    val_iter = data_utils.get_dataset(
-      val_data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'], repeat=False)
+  # Always use the-verdict.txt for validation
+  print("Loading validation data from the-verdict.txt...")
+  val_data = load_validation_data()
+  val_iter = data_utils.get_dataset(
+    val_data, gpt_tokenizer, config['max_length'],
+    config['batch_size'], config['stride'], repeat=False)
 
   # Wrap iterators to convert to JAX arrays
   train_iter = data_utils.ds_as_jax(train_iter)
@@ -257,44 +222,12 @@ def main():
   print("\nInitializing model...")
   gpt_model = model.GPTModel(model_config)
 
-  # Create decay mask function for optimizer
-  def decay_mask(trainable_params):
-    """Create mask for weight decay - True = apply decay, False = no decay.
-
-    PyTorch AdamW by default excludes bias and layer norm parameters from decay.
-    We need to match this behavior by recursively traversing the param tree.
-    """
-    def _make_mask(path, value):
-      # path is a tuple of keys leading to this parameter
-      path_str = '/'.join(str(p) for p in path)
-
-      # Don't decay any biases (check if 'bias' appears anywhere in path)
-      if 'bias' in path_str:
-        return False
-
-      # Don't decay layer norm scale parameters
-      if 'layer_norm' in path_str.lower() or 'layernorm' in path_str.lower():
-        return False
-
-      # Don't decay embeddings (token_embed and pos_embed)
-      if 'embed' in path_str and 'embedding' in path_str:
-        return False
-
-      # Apply decay to all other parameters (kernels/weights only)
-      return True
-
-    # Use jax.tree_util to traverse the entire parameter tree
-    return jax.tree_util.tree_map_with_path(
-      lambda path, x: _make_mask(path, x),
-      trainable_params
-    )
-
   # Create optimizer with weight decay mask
   optimizer = optax.adamw(
     learning_rate=config['learning_rate'],
     weight_decay=config['weight_decay'],
     eps=1e-8,
-    mask=decay_mask)
+    mask=mask_utils.decay_mask)
 
   # Create training state (or load from checkpoint)
   if config['resume_from'] is not None:
@@ -347,11 +280,17 @@ def main():
   start_time = time.time()
   best_loss = float('inf') if not metrics['val_loss'] else min(metrics['val_loss'])
 
+  # Track tokens processed
+  tokens_processed = 0
+
   step = start_step
   for inputs, targets in train_iter:
     step += 1
     if step > config['train_steps']:
       break
+
+    # Count tokens in this batch
+    tokens_processed += inputs.size
 
     # Generate dropout key
     rng, dropout_rng = jax.random.split(rng)
@@ -380,12 +319,14 @@ def main():
 
       elapsed = time.time() - start_time
       samples_per_sec = step * config['batch_size'] / elapsed
+      tokens_per_sec = tokens_processed / elapsed
 
       print(f"Step {step:5d} | "
          f"Train Loss: {train_loss:.4f} | "
          f"Val Loss: {val_loss:.4f} | "
          f"Best Loss: {best_loss:.4f} | "
-         f"{samples_per_sec:.0f} samples/s")
+         f"Tokens: {tokens_processed:,} | "
+         f"{tokens_per_sec:.0f} tok/s")
 
       # Save checkpoint
       if step % config['checkpoint_every'] == 0:
