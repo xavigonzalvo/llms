@@ -133,13 +133,20 @@ def main():
     # Load dataset
     print("\nLoading dataset...")
     text_data = data_utils.get_data()
-    (train_ds, val_ds) = data_utils.get_dataset(
+    (train_iter, val_iter, num_train_sequences) = data_utils.get_dataset(
         text_data, gpt_tokenizer, config['train_ratio'],
         config['max_length'], config['batch_size'],
         config['stride'])
     
-    # Convert TF datasets to JAX iterators
-    train_iter = data_utils.ds_as_jax(train_ds)
+    # Wrap iterators to convert to JAX arrays
+    train_iter = data_utils.ds_as_jax(train_iter)
+    
+    # Cache validation batches for efficient evaluation
+    print("Caching validation batches...")
+    val_batches = []
+    for val_inputs, val_targets in data_utils.ds_as_jax(val_iter):
+        val_batches.append((val_inputs, val_targets))
+    print(f"Cached {len(val_batches)} validation batches")
     
     # Initialize model
     rng = jax.random.PRNGKey(42)
@@ -237,8 +244,7 @@ def main():
         if step % config['eval_every'] == 0 or step == 1:
             # Evaluate on full validation set (no dropout)
             val_losses = []
-            val_iter_eval = data_utils.ds_as_jax(val_ds)
-            for val_inputs, val_targets in val_iter_eval:
+            for val_inputs, val_targets in val_batches:
                 val_loss = eval_step(state.params, buffers, val_inputs, val_targets)
                 val_losses.append(float(val_loss))
             
