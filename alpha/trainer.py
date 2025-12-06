@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import optax
 from flax.training import train_state
+from tensorboardX import SummaryWriter
 
 from lib import data_utils
 from lib import data_utils_mixture
@@ -84,7 +85,7 @@ def create_train_state(rng, gpt_model, model_config, optimizer):
 
 
 def create_train_step(gpt_model):
-  """Create JIT-compiled training step with static arguments."""
+  """Create JIT-compiled training step that computes loss and gradients."""
   @jax.jit
   def train_step(state, buffers, inputs, targets, rng):
     def loss_fn(trainable_params):
@@ -92,9 +93,30 @@ def create_train_step(gpt_model):
       return gpt_model.compute_loss(params_with_buffers, inputs, targets, rng, train=True)
 
     loss, grads = jax.value_and_grad(loss_fn)(state.params)
-    state = state.apply_gradients(grads=grads)
-    return state, loss
+    return loss, grads
   return train_step
+
+
+def create_accumulate_gradients_fn():
+  """Create function to accumulate gradients across multiple batches."""
+  @jax.jit
+  def accumulate_gradients(accumulated_grads, new_grads):
+    """Add new gradients to accumulated gradients."""
+    return jax.tree.map(lambda a, n: a + n, accumulated_grads, new_grads)
+  return accumulate_gradients
+
+
+def create_apply_gradients_fn():
+  """Create function to scale and apply accumulated gradients."""
+  @jax.jit
+  def apply_gradients(state, accumulated_grads, num_accumulation_steps):
+    """Scale accumulated gradients and update model parameters."""
+    # Average the accumulated gradients
+    scaled_grads = jax.tree.map(lambda g: g / num_accumulation_steps, accumulated_grads)
+    # Apply the averaged gradients
+    state = state.apply_gradients(grads=scaled_grads)
+    return state
+  return apply_gradients
 
 
 def create_eval_step(gpt_model):
@@ -145,6 +167,10 @@ def main():
                       help='Random seed for mixture sampling (default: 42)')
   parser.add_argument('--stats-every', type=int, default=2000,
                       help='Print mixture statistics every N steps (default: 2000)')
+  parser.add_argument('--gradient-accumulation-steps', type=int, default=1,
+                      help='Number of steps to accumulate gradients before updating (default: 1, no accumulation)')
+  parser.add_argument('--logdir', type=str, default=None,
+                      help='TensorBoard log directory (default: None, no TensorBoard logging)')
   args = parser.parse_args()
 
   # Check devices
@@ -175,6 +201,8 @@ def main():
     'mixture_config': args.mixture_config,
     'mixture_seed': args.mixture_seed,
     'stats_every': args.stats_every,
+    'gradient_accumulation_steps': args.gradient_accumulation_steps,
+    'logdir': args.logdir,
   }
 
   print("\nConfiguration:")
@@ -246,10 +274,29 @@ def main():
   print("\nInitializing model...")
   gpt_model = model.GPTModel(model_config)
 
-  # Create optimizer with weight decay mask
+  # Create learning rate schedule: warmup + cosine decay
+  warmup_schedule = optax.linear_schedule(
+    init_value=0.0,
+    end_value=config['learning_rate'],
+    transition_steps=config['warmup_steps']
+  )
+
+  cosine_schedule = optax.cosine_decay_schedule(
+    init_value=config['learning_rate'],
+    decay_steps=config['train_steps'] - config['warmup_steps'],
+    alpha=0.1  # Decay to 10% of peak LR
+  )
+
+  lr_schedule = optax.join_schedules(
+    schedules=[warmup_schedule, cosine_schedule],
+    boundaries=[config['warmup_steps']]
+  )
+
+  # Create optimizer with weight decay mask and learning rate schedule
   optimizer = optax.adamw(
-    learning_rate=config['learning_rate'],
+    learning_rate=lr_schedule,
     weight_decay=config['weight_decay'],
+    b2=0.95,  # GPT-2 recommended beta_2
     eps=1e-8,
     mask=mask_utils.decay_mask)
 
@@ -276,7 +323,8 @@ def main():
     metrics = {
       'steps': [],
       'train_loss': [],
-      'val_loss': []
+      'val_loss': [],
+      'learning_rate': []
     }
 
   # Count parameters
@@ -284,9 +332,20 @@ def main():
   num_params, _ = gpt_model.count_trainable_parameters(full_params)
   print(f"Model parameters: {num_params:,}")
 
+  # Initialize TensorBoard writer
+  writer = None
+  if config['logdir'] is not None:
+    from pathlib import Path
+    logdir = Path(config['logdir'])
+    logdir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(str(logdir))
+    print(f"TensorBoard logging to: {logdir}")
+
   # Create training and evaluation step functions.
   train_step = create_train_step(gpt_model)
   eval_step = create_eval_step(gpt_model)
+  accumulate_grads_fn = create_accumulate_gradients_fn()
+  apply_grads_fn = create_apply_gradients_fn()
 
   # Create JIT-compiled generator for text generation
   generate_fn = tokenizer.build_generator(
@@ -307,68 +366,109 @@ def main():
   # Track tokens processed
   tokens_processed = 0
 
+  # Initialize gradient accumulation
+  accumulated_grads = None
+  accumulated_loss = 0.0
+  micro_step = 0
+
   step = start_step
   for inputs, targets in train_iter:
-    step += 1
-    if step > config['train_steps']:
-      break
-
     # Count tokens in this batch
     tokens_processed += inputs.size
 
     # Generate dropout key
     rng, dropout_rng = jax.random.split(rng)
 
-    # Training step using TrainState
-    state, train_loss = train_step(state, buffers, inputs, targets, dropout_rng)
+    # Compute gradients for this micro-batch
+    loss, grads = train_step(state, buffers, inputs, targets, dropout_rng)
+    accumulated_loss += loss
 
-    # Evaluation
-    if step % config['eval_every'] == 0 or step == 1:
-      # Evaluate on full validation set (no dropout)
-      val_losses = []
-      for val_inputs, val_targets in val_batches:
-        val_loss = eval_step(state.params, buffers, val_inputs, val_targets)
-        val_losses.append(float(val_loss))
+    # Accumulate gradients
+    if accumulated_grads is None:
+      accumulated_grads = grads
+    else:
+      accumulated_grads = accumulate_grads_fn(accumulated_grads, grads)
 
-      val_loss = jnp.mean(jnp.array(val_losses))
+    micro_step += 1
 
-      # Track best loss
-      if val_loss < best_loss:
-        best_loss = val_loss
+    # Apply gradients after accumulating enough micro-batches
+    if micro_step >= config['gradient_accumulation_steps']:
+      step += 1
+      if step > config['train_steps']:
+        break
 
-      # Store metrics
-      metrics['steps'].append(step)
-      metrics['train_loss'].append(float(train_loss))
-      metrics['val_loss'].append(float(val_loss))
+      # Apply accumulated gradients
+      state = apply_grads_fn(state, accumulated_grads, config['gradient_accumulation_steps'])
 
-      elapsed = time.time() - start_time
-      samples_per_sec = step * config['batch_size'] / elapsed
-      tokens_per_sec = tokens_processed / elapsed
+      # Average the loss over micro-batches
+      train_loss = accumulated_loss / config['gradient_accumulation_steps']
 
-      print(f"Step {step:5d} | "
-         f"Train Loss: {train_loss:.4f} | "
-         f"Val Loss: {val_loss:.4f} | "
-         f"Best Loss: {best_loss:.4f} | "
-         f"Tokens: {tokens_processed:,} | "
-         f"{tokens_per_sec:.0f} tok/s")
+      # Reset accumulation
+      accumulated_grads = None
+      accumulated_loss = 0.0
+      micro_step = 0
 
-      # Save checkpoint
-      if step % config['checkpoint_every'] == 0:
-        rng, gen_rng = jax.random.split(rng)
-        # Generate sample text
-        token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, "Every effort moves you")
-        predicted_token_ids = generate_fn(state.params, buffers, token_ids, gen_rng)
-        generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
-        print("\n--- Sample Generated Text ---")
-        print(generated_text)
-        print("-----------------------------\n")
+      # Evaluation
+      if step % config['eval_every'] == 0 or step == 1:
+        # Evaluate on full validation set (no dropout)
+        val_losses = []
+        for val_inputs, val_targets in val_batches:
+          val_loss = eval_step(state.params, buffers, val_inputs, val_targets)
+          val_losses.append(float(val_loss))
 
-        print("Saving checkpoint...")
-        save_checkpoint(config['checkpoint_dir'], step, state, metrics)
+        val_loss = jnp.mean(jnp.array(val_losses))
 
-    # Print mixture statistics periodically
-    if config['mixture_config'] is not None and step % config['stats_every'] == 0:
-      train_iter.print_stats()
+        # Track best loss
+        if val_loss < best_loss:
+          best_loss = val_loss
+
+        # Get current learning rate
+        current_lr = lr_schedule(state.step)
+
+        # Store metrics
+        metrics['steps'].append(step)
+        metrics['train_loss'].append(float(train_loss))
+        metrics['val_loss'].append(float(val_loss))
+        metrics['learning_rate'].append(float(current_lr))
+
+        # Log to TensorBoard
+        if writer is not None:
+          writer.add_scalar('loss/train', float(train_loss), step)
+          writer.add_scalar('loss/val', float(val_loss), step)
+          writer.add_scalar('loss/best', best_loss, step)
+          writer.add_scalar('learning_rate', float(current_lr), step)
+          writer.add_scalar('throughput/tokens_per_sec', tokens_processed / (time.time() - start_time), step)
+          writer.add_scalar('throughput/tokens_total', tokens_processed, step)
+
+        elapsed = time.time() - start_time
+        effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
+        samples_per_sec = step * effective_batch_size / elapsed
+        tokens_per_sec = tokens_processed / elapsed
+
+        print(f"Step {step:5d} | "
+           f"Train Loss: {train_loss:.4f} | "
+           f"Val Loss: {val_loss:.4f} | "
+           f"Best Loss: {best_loss:.4f} | "
+           f"Tokens: {tokens_processed:,} | "
+           f"{tokens_per_sec:.0f} tok/s")
+
+        # Save checkpoint
+        if step % config['checkpoint_every'] == 0:
+          rng, gen_rng = jax.random.split(rng)
+          # Generate sample text
+          token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, "Every effort moves you")
+          predicted_token_ids = generate_fn(state.params, buffers, token_ids, gen_rng)
+          generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
+          print("\n--- Sample Generated Text ---")
+          print(generated_text)
+          print("-----------------------------\n")
+
+          print("Saving checkpoint...")
+          save_checkpoint(config['checkpoint_dir'], step, state, metrics)
+
+      # Print mixture statistics periodically
+      if config['mixture_config'] is not None and step % config['stats_every'] == 0:
+        train_iter.print_stats()
 
   total_time = time.time() - start_time
 
@@ -376,13 +476,19 @@ def main():
   print("Training completed!")
   print("-"*60)
   print(f"Total time: {total_time:.2f} seconds")
-  print(f"Average throughput: {config['train_steps'] * config['batch_size'] / total_time:.0f} samples/s")
+  effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
+  print(f"Average throughput: {config['train_steps'] * effective_batch_size / total_time:.0f} samples/s")
   print(f"Final train loss: {metrics['train_loss'][-1]:.4f}")
   print(f"Final val loss: {metrics['val_loss'][-1]:.4f}")
 
   # Save final checkpoint
   print("\nSaving final checkpoint...")
   save_checkpoint(config['checkpoint_dir'], 'final', state, metrics)
+
+  # Close TensorBoard writer
+  if writer is not None:
+    writer.close()
+    print("TensorBoard logs saved")
 
   print("\n" + "="*60)
   print("All done! ✓")
