@@ -4,7 +4,10 @@ Generate a trainer call with the right parameters based on total_tokens.
 
 Usage:
   python generate_trainer_call.py 1000000000
-  python generate_trainer_call.py 1000000000 --config-name my_config
+  python generate_trainer_call.py 1_000_000_000
+  python generate_trainer_call.py 1b
+  python generate_trainer_call.py 2.5b --config-name large
+  python generate_trainer_call.py 100m
 """
 import argparse
 
@@ -12,24 +15,12 @@ import argparse
 # Default training configuration
 # Modify these parameters as needed for your training runs
 # Number of checkpoints to create during training
-NUM_CHECKPOINTS = 10
+NUM_CHECKPOINTS = 50
 
 # Number of evaluation/stats points during training
 NUM_EVAL_STATS_POINTS = 100
 
 TRAINING_CONFIGS = {
-    'small': {
-        'batch_size': 20,
-        'max_length': 256,
-        'learning_rate': 5e-4,
-        'weight_decay': 0.03,
-        'warmup_steps': 4000,
-        'gradient_accumulation_steps': 4,
-        'checkpoint_dir': './checkpoints_large',
-        'model_name': 'gpt-124m-short-context',
-        'mixture-config': 'mixture_config_large.json',
-        'logdir': './checkpoints_large/',
-    },
     'large': {
         'batch_size': 10,
         'max_length': 512,
