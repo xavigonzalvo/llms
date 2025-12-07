@@ -206,7 +206,7 @@ class MixtureDataset:
           continue
 
         # Tokenize and add to buffer
-        doc_tokens = self.tokenizer.encode(text)
+        doc_tokens = self.tokenizer.encode(text, allowed_special={"<|endoftext|>"})
         token_buffer.extend(doc_tokens)
 
         dataset_info['docs_processed'] += 1
