@@ -54,45 +54,37 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
                  lower values make it more deterministic. Use 0.0 for greedy sampling.
   """
 
-  def _generate_impl(params, buffers, token_ids, rng_key):
+  def _generate_impl(params, buffers, token_ids, initial_length, rng_key):
     # 1. Setup shapes and buffers
-    batch_size, current_len = token_ids.shape
+    batch_size = token_ids.shape[0]
 
-    # Create sequence with space for generation
-    # Pad left to ensure we always have at least context_length tokens for slicing
-    # Pad right to have room for new tokens
-    left_pad = max(0, context_length - current_len)
-    padded_seq = jnp.pad(token_ids, ((0, 0), (left_pad, max_new_tokens)))
-
-    # Adjust current_len to account for left padding
-    current_len = current_len + left_pad
+    # token_ids is already padded to the right size outside this function
+    current_seq = token_ids
 
     def step_fn(carry, _):
       current_seq, idx, rng = carry
       rng, step_rng = jax.random.split(rng)
 
       # 2. Dynamic Windowing
-      # Mimic PyTorch's behavior: current_seq[:, -context_length:]
-      # This takes the last context_length tokens from the sequence up to position idx
-
+      # Take the last context_length tokens from the sequence up to position idx
       # We want: current_seq[:, :idx][:, -context_length:]
-      # Which is: current_seq[:, max(0, idx-context_length):idx]
 
       # Calculate where to start the slice
-      # If idx < context_length, start at 0, otherwise start at idx-context_length
       start_idx = jnp.maximum(0, idx - context_length)
 
-      # Always slice context_length tokens (dynamic_slice requires static size)
-      # We'll mask out invalid positions afterward
+      # When idx < context_length: start_idx = 0, window is [0:context_length], valid is [0:idx]
+      # When idx >= context_length: start_idx = idx - context_length, window is [start_idx:start_idx+context_length], all valid
+
+      # Use dynamic_slice which requires static size, so always slice context_length tokens
       input_window = jax.lax.dynamic_slice(
           current_seq,
           (0, start_idx),
           (batch_size, context_length)
       )
 
-      # When idx < context_length, we need to mask out the "future" tokens
-      # that haven't been generated yet (they're still padding from initialization)
-      # Tokens at positions [idx - start_idx, context_length) should be masked
+      # When idx < context_length, we have valid tokens in positions [0:idx] of the original sequence
+      # In the window (which starts at start_idx=0), valid positions are [0:idx]
+      # Positions [idx:context_length] contain future padding (zeros) that should be masked
       valid_length = jnp.minimum(idx - start_idx, context_length)
       positions = jnp.arange(context_length)
       mask = positions < valid_length
@@ -101,8 +93,19 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
       # 3. Model Inference
       logits = model.apply({'params': params, 'buffers': buffers}, input_window, train=False)
 
-      # Take the last token's logits to predict the next step
-      next_token_logits = logits[:, -1, :]
+      # The logits are (batch_size, context_length, vocab_size)
+      # We need the logits corresponding to the LAST VALID token in the window
+      # When valid_length < context_length, we want logits[:, valid_length-1, :]
+      # When valid_length == context_length, we want logits[:, context_length-1, :] = logits[:, -1, :]
+      # So in general: logits[:, valid_length-1, :]
+
+      # Let's use dynamic indexing to get the right position
+      last_valid_pos_in_window = valid_length - 1  # This is where our last real token is
+      # For batch operations, we need to index correctly
+      # logits shape: (batch_size, context_length, vocab_size)
+      # We want: for each batch b, take logits[b, last_valid_pos_in_window, :]
+      batch_indices = jnp.arange(batch_size)
+      next_token_logits = logits[batch_indices, last_valid_pos_in_window, :]
 
       # 4. Temperature Sampling
       if temperature == 0.0:
@@ -122,13 +125,28 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
 
     # 6. Execute Scan
     # We scan exactly 'max_new_tokens' times
-    init_val = (padded_seq, current_len, rng_key)
+    init_val = (current_seq, initial_length, rng_key)
     (final_seq, final_idx, _), _ = jax.lax.scan(step_fn, init_val, None, length=max_new_tokens)
 
-    # Return only the original + generated tokens, removing left padding
-    # Use dynamic_slice since final_idx is dynamic
-    total_length = current_len + max_new_tokens - left_pad
-    return jax.lax.dynamic_slice(final_seq, (0, left_pad), (batch_size, total_length))
+    # Return the full sequence and the final index (we'll trim outside JIT)
+    return final_seq, final_idx
 
-  # Return the JIT-compiled version of the inner function
-  return jax.jit(_generate_impl)
+  # Create a wrapper that handles padding and trimming outside of JIT
+  def generator_wrapper(params, buffers, token_ids, rng_key):
+    batch_size, current_len = token_ids.shape
+    # Pad to context_length + max_new_tokens
+    max_seq_length = context_length + max_new_tokens
+    pad_amount = max_seq_length - current_len
+    if pad_amount > 0:
+      padded_token_ids = jnp.pad(token_ids, ((0, 0), (0, pad_amount)))
+    else:
+      padded_token_ids = token_ids
+
+    final_seq, final_idx = jitted_impl(params, buffers, padded_token_ids, current_len, rng_key)
+    # Trim to the actual length (original + generated)
+    return final_seq[:, :final_idx]
+
+  # JIT compile the inner implementation
+  jitted_impl = jax.jit(_generate_impl)
+
+  return generator_wrapper
