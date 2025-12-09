@@ -274,23 +274,61 @@ def main():
   print("\nInitializing model...")
   gpt_model = model.GPTModel(model_config)
 
+  # Load checkpoint if resuming
+  checkpoint_data = None
+  start_step = 0
+  if config['resume_from'] is not None:
+    checkpoint_step, checkpoint_params, checkpoint_metrics = load_checkpoint(config['resume_from'])
+    checkpoint_data = (checkpoint_step, checkpoint_params, checkpoint_metrics)
+    start_step = checkpoint_step
+    print(f"Resuming from step {start_step}")
+    print(f"Adjusting learning rate schedule for remaining {config['train_steps'] - start_step} steps")
+
   # Create learning rate schedule: warmup + cosine decay
-  warmup_schedule = optax.linear_schedule(
-    init_value=0.0,
-    end_value=config['learning_rate'],
-    transition_steps=config['warmup_steps']
-  )
+  # Adjust schedule based on starting step
+  if start_step < config['warmup_steps']:
+    # Still in warmup phase
+    warmup_schedule = optax.linear_schedule(
+      init_value=0.0,
+      end_value=config['learning_rate'],
+      transition_steps=config['warmup_steps'] - start_step
+    )
 
-  cosine_schedule = optax.cosine_decay_schedule(
-    init_value=config['learning_rate'],
-    decay_steps=config['train_steps'] - config['warmup_steps'],
-    alpha=0.1  # Decay to 10% of peak LR
-  )
+    cosine_schedule = optax.cosine_decay_schedule(
+      init_value=config['learning_rate'],
+      decay_steps=config['train_steps'] - config['warmup_steps'],
+      alpha=0.1  # Decay to 10% of peak LR
+    )
 
-  lr_schedule = optax.join_schedules(
-    schedules=[warmup_schedule, cosine_schedule],
-    boundaries=[config['warmup_steps']]
-  )
+    lr_schedule = optax.join_schedules(
+      schedules=[warmup_schedule, cosine_schedule],
+      boundaries=[config['warmup_steps'] - start_step]
+    )
+  else:
+    # Past warmup, only cosine decay
+    # Calculate what the LR should be at the resume point
+    steps_into_decay = start_step - config['warmup_steps']
+    total_decay_steps = config['train_steps'] - config['warmup_steps']
+    remaining_decay_steps = config['train_steps'] - start_step
+
+    # Safety check
+    if remaining_decay_steps <= 0:
+      raise ValueError(f"Invalid configuration: train_steps ({config['train_steps']}) must be greater than start_step ({start_step})")
+    if total_decay_steps <= 0:
+      raise ValueError(f"Invalid configuration: train_steps ({config['train_steps']}) must be greater than warmup_steps ({config['warmup_steps']})")
+
+    # Calculate current LR using cosine formula
+    alpha = 0.1
+    progress = steps_into_decay / total_decay_steps
+    current_lr = config['learning_rate'] * (alpha + (1 - alpha) * 0.5 * (1 + jnp.cos(jnp.pi * progress)))
+
+    # Create schedule from current LR to minimum LR over remaining steps
+    lr_schedule = optax.cosine_decay_schedule(
+      init_value=float(current_lr),
+      decay_steps=remaining_decay_steps,
+      alpha=0.1
+    )
+    print(f"Continuing cosine decay from LR {current_lr:.6f} over {remaining_decay_steps} remaining steps")
 
   # Create optimizer with weight decay mask and learning rate schedule
   optimizer = optax.adamw(
@@ -301,23 +339,23 @@ def main():
     mask=mask_utils.decay_mask)
 
   # Create training state (or load from checkpoint)
-  if config['resume_from'] is not None:
-    # Load checkpoint
-    checkpoint_step, checkpoint_params, checkpoint_metrics = load_checkpoint(config['resume_from'])
+  if checkpoint_data is not None:
+    # Unpack checkpoint data
+    checkpoint_step, checkpoint_params, checkpoint_metrics = checkpoint_data
 
     # Create state from checkpoint
+    # Note: optimizer state will be reset (momentum, etc.) but params are restored
     state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
-    state = state.replace(step=checkpoint_step, params=checkpoint_params)
+    state = state.replace(params=checkpoint_params)
 
     # Restore metrics
     metrics = checkpoint_metrics
-    start_step = checkpoint_step
 
-    print(f"Resuming from step {start_step}")
+    print(f"Loaded checkpoint from step {checkpoint_step}")
+    print(f"Optimizer state reset (momentum cleared)")
   else:
     # Create fresh training state
     state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
-    start_step = 0
 
     # Initialize metrics storage
     metrics = {
@@ -371,7 +409,8 @@ def main():
   accumulated_loss = 0.0
   micro_step = 0
 
-  step = start_step
+  # Track actual training step (for logging/checkpoints)
+  actual_step = start_step
   for inputs, targets in train_iter:
     # Count tokens in this batch
     tokens_processed += inputs.size
@@ -393,8 +432,8 @@ def main():
 
     # Apply gradients after accumulating enough micro-batches
     if micro_step >= config['gradient_accumulation_steps']:
-      step += 1
-      if step > config['train_steps']:
+      actual_step += 1
+      if actual_step > config['train_steps']:
         break
 
       # Apply accumulated gradients
@@ -409,7 +448,7 @@ def main():
       micro_step = 0
 
       # Evaluation
-      if step % config['eval_every'] == 0 or step == 1:
+      if actual_step % config['eval_every'] == 0 or actual_step == start_step + 1:
         # Evaluate on full validation set (no dropout)
         val_losses = []
         for val_inputs, val_targets in val_batches:
@@ -422,30 +461,31 @@ def main():
         if val_loss < best_loss:
           best_loss = val_loss
 
-        # Get current learning rate
-        current_lr = lr_schedule(state.step)
+        # Get current learning rate by passing steps since resume to adjusted schedule
+        schedule_step = actual_step - start_step
+        current_lr = lr_schedule(schedule_step)
 
         # Store metrics
-        metrics['steps'].append(step)
+        metrics['steps'].append(actual_step)
         metrics['train_loss'].append(float(train_loss))
         metrics['val_loss'].append(float(val_loss))
         metrics['learning_rate'].append(float(current_lr))
 
         # Log to TensorBoard
         if writer is not None:
-          writer.add_scalar('loss/train', float(train_loss), step)
-          writer.add_scalar('loss/val', float(val_loss), step)
-          writer.add_scalar('loss/best', best_loss, step)
-          writer.add_scalar('learning_rate', float(current_lr), step)
-          writer.add_scalar('throughput/tokens_per_sec', tokens_processed / (time.time() - start_time), step)
-          writer.add_scalar('throughput/tokens_total', tokens_processed, step)
+          writer.add_scalar('loss/train', float(train_loss), actual_step)
+          writer.add_scalar('loss/val', float(val_loss), actual_step)
+          writer.add_scalar('loss/best', best_loss, actual_step)
+          writer.add_scalar('learning_rate', float(current_lr), actual_step)
+          writer.add_scalar('throughput/tokens_per_sec', tokens_processed / (time.time() - start_time), actual_step)
+          writer.add_scalar('throughput/tokens_total', tokens_processed, actual_step)
 
         elapsed = time.time() - start_time
         effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
-        samples_per_sec = step * effective_batch_size / elapsed
+        samples_per_sec = (actual_step - start_step) * effective_batch_size / elapsed
         tokens_per_sec = tokens_processed / elapsed
 
-        print(f"Step {step:5d} | "
+        print(f"Step {actual_step:5d} | "
            f"Train Loss: {train_loss:.4f} | "
            f"Val Loss: {val_loss:.4f} | "
            f"Best Loss: {best_loss:.4f} | "
@@ -453,7 +493,7 @@ def main():
            f"{tokens_per_sec:.0f} tok/s")
 
         # Save checkpoint
-        if step % config['checkpoint_every'] == 0:
+        if actual_step % config['checkpoint_every'] == 0:
           rng, gen_rng = jax.random.split(rng)
           # Generate sample text
           token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, "Every effort moves you")
@@ -464,10 +504,12 @@ def main():
           print("-----------------------------\n")
 
           print("Saving checkpoint...")
-          save_checkpoint(config['checkpoint_dir'], step, state, metrics)
+          # Save checkpoint with actual_step for proper resuming
+          checkpoint_state = state.replace(step=actual_step)
+          save_checkpoint(config['checkpoint_dir'], actual_step, checkpoint_state, metrics)
 
       # Print mixture statistics periodically
-      if config['mixture_config'] is not None and step % config['stats_every'] == 0:
+      if config['mixture_config'] is not None and actual_step % config['stats_every'] == 0:
         train_iter.print_stats()
 
   total_time = time.time() - start_time
@@ -477,13 +519,15 @@ def main():
   print("-"*60)
   print(f"Total time: {total_time:.2f} seconds")
   effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
-  print(f"Average throughput: {config['train_steps'] * effective_batch_size / total_time:.0f} samples/s")
+  steps_trained = actual_step - start_step
+  print(f"Average throughput: {steps_trained * effective_batch_size / total_time:.0f} samples/s")
   print(f"Final train loss: {metrics['train_loss'][-1]:.4f}")
   print(f"Final val loss: {metrics['val_loss'][-1]:.4f}")
 
   # Save final checkpoint
   print("\nSaving final checkpoint...")
-  save_checkpoint(config['checkpoint_dir'], 'final', state, metrics)
+  final_state = state.replace(step=actual_step)
+  save_checkpoint(config['checkpoint_dir'], 'final', final_state, metrics)
 
   # Close TensorBoard writer
   if writer is not None:
