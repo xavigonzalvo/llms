@@ -27,7 +27,7 @@ GPT_CONFIG_124M = {
   "num_heads": 12,
   "num_layers": 12,
   "dropout_rate": 0.1,
-  "qkv_bias": False,
+  "qkv_bias": True,  # HuggingFace GPT-2 uses qkv_bias=True
 }
 
 

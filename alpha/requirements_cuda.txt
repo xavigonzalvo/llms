@@ -6,3 +6,5 @@ matplotlib
 tiktoken
 datasets
 pytest
+python-dotenv
+openai

@@ -6,3 +6,7 @@ jax
 jaxlib
 pytest
 tensorflow
+matplotlib
+tensorboardX
+python-dotenv
+openai
