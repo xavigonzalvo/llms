@@ -49,7 +49,7 @@ Compare your trained model against GPT-2:
 
 ```bash
 python compare.py \
-  --reference outputs/gpt2_reference.json \
+  --reference outputs/gpt2.json \
   outputs/trained_step_101556.json
 ```
 

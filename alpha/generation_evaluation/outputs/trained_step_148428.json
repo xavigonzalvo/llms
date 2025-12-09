@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "../checkpoints_large/checkpoint_148428.pkl",
+    "model_label": "trained",
+    "step": 148428,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2025-12-09T17:22:22.231184"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is no different. The world of AI has been evolving and is expected to adapt to the ever changing world.\nOne of the biggest things that AI is used is to connect these data to the world and to the world. The AI-driven AI-"
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, they created their own \"home\" with friends and families, and then grew a way of walking around the house, and eventually became friends.\n\nIn the early 1900s, the house was sold as a \"flower house\" to the Tr"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was the first \"Seymour'sdown\" probe, the first to be launched in the US. The probe is named after the French chemist Pierre-Louis Baudelaire.\n\nThe first orbital orbiter to successfully launch the probe was"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will reach a multi-million dollar increase in the global economy.\nThe first and foremost point of the global pandemic is the need for people to be smart, happy, and grounded. The first time people are constantly on the rise, and this is"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is that you are more secure than ever. That's what we just want to be.\nYou're going to need to make a difference. Let's say that you're going to make a difference. Let's say that you're going to make a"
+    }
+  ]
+}

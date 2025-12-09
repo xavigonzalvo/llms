@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "../checkpoints_large_1/gpt2_hf_converted.pkl",
+    "model_label": "gpt2",
+    "step": 0,
+    "model_name": "gpt-124m",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124439808,
+    "timestamp": "2025-12-08T19:01:26.277659"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is at stake, says Paul Wilson, a professor of cognitive science at Northeastern University.\n\n\"I don't think we're going to start to do it until we're able to sit down and actually start to work on AI,\" said Wilson."
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, they created their own \"home\" in order to provide the necessities of life to their colonists. It was only after they were forced to return to their native land that they could begin to take their own lives.\n\nThe colonization of the islands"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the brain was literally firing off neurons. We don't know what happened to the neurons after they were fired off. We're just not sure,\" said lead author Jonathan L. Hargreaves, a neuroscientist at the University of Washington"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will reach a tipping point in which an extinction in the event of a suitable climatic condition is achieved. This event is labelled \"pre-Columbian\" in the book of Genesis.\n\nThe extinction event is caused by the extinction of at least 300"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is not to be unhappy. It is to be happy. The happiness of the people is to be successful in every way. The happiness of the people is to be rich in every way, to be happy for ever, and to be happy for ever."
+    }
+  ]
+}

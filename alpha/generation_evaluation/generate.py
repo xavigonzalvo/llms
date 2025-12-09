@@ -111,25 +111,16 @@ def main():
     else:
         prompts = args.prompts
 
-    # Handle checkpoint path - could be file or directory
+    # Handle checkpoint path - must be a specific file
     checkpoint_path = Path(args.checkpoint_path)
 
-    if checkpoint_path.is_dir():
-        # Find the latest checkpoint in the directory
-        checkpoints = list(checkpoint_path.glob('checkpoint_*.pkl'))
-        if not checkpoints:
-            print(f"Error: No checkpoints found in {checkpoint_path}")
-            return
-
-        # Sort by step number (extracted from filename) to get the latest
-        def get_step_number(path):
-            return int(path.stem.split('_')[1])
-
-        checkpoints = sorted(checkpoints, key=get_step_number)
-        checkpoint_path = checkpoints[-1]
-        print(f"Using latest checkpoint: {checkpoint_path}")
-    elif not checkpoint_path.exists():
+    if not checkpoint_path.exists():
         print(f"Error: Checkpoint not found at {checkpoint_path}")
+        return
+
+    if checkpoint_path.is_dir():
+        print(f"Error: Please provide a specific checkpoint file, not a directory")
+        print(f"Example: {checkpoint_path}/checkpoint_249984.pkl")
         return
 
     # Load checkpoint
