@@ -33,6 +33,18 @@ TRAINING_CONFIGS = {
         'mixture-config': 'mixture_config_large.json',
         'logdir': './checkpoints_large/',
     },
+    'instructions': {
+        'batch_size': 10,
+        'max_length': 512,
+        'learning_rate': 5e-4,
+        'weight_decay': 0.03,
+        'warmup_steps': 40,
+        'gradient_accumulation_steps': 4,
+        'checkpoint_dir': './checkpoints_large_instructions',
+        'model_name': 'gpt-124m-short-context',
+        'task_name': 'instruction_tuning',
+        'logdir': './checkpoints_large_instructions/',
+    },
 }
 
 
@@ -156,7 +168,11 @@ Examples:
     max_length = config['max_length']
     grad_accum = config.get('gradient_accumulation_steps', 1)
 
-    steps = calculate_steps(args.total_tokens, batch_size, max_length)
+    # For instructions config, fix steps to 250
+    if args.config_name == 'instructions':
+        steps = 250
+    else:
+        steps = calculate_steps(args.total_tokens, batch_size, max_length)
     tokens_per_step = batch_size * max_length
     effective_batch = batch_size * grad_accum
     effective_tokens_per_step = effective_batch * max_length

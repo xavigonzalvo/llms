@@ -12,6 +12,9 @@ from lib import tokenizer
 from lib import model
 from lib import model_configs
 
+# Special tokens for instruction fine-tuning
+SPECIAL_TOKENS = {"<|user|>", "<|assistant|>", "<|endoftext|>"}
+
 
 def load_checkpoint(checkpoint_path):
   """Load a training checkpoint.
@@ -58,9 +61,15 @@ def create_generator(model_instance, context_length, max_new_tokens, temperature
 
 
 def chat_loop(model_instance, params, gpt_tokenizer, config,
-       temperature=0.7, top_k=50, max_tokens=100):
-  """Interactive chat loop."""
+       temperature=0.7, top_k=50, max_tokens=100, use_instruction_format=False):
+  """Interactive chat loop.
+
+  Args:
+    use_instruction_format: If True, format prompts with <|user|> and <|assistant|> tokens
+                           for instruction-tuned models.
+  """
   context_length = config['context_length']
+  conversation_history = []  # Track conversation for context
 
   print("\n" + "="*60)
   print("JAX LLM Chat Tool")
@@ -69,10 +78,12 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
   print(f"Context length: {context_length}")
   print(f"Temperature: {temperature}")
   print(f"Max tokens: {max_tokens}")
+  print(f"Instruction format: {'Enabled' if use_instruction_format else 'Disabled'}")
   print("\nType your prompt and press Enter to generate text.")
   print("Commands:")
   print("  /temp <value>  - Set temperature (e.g., /temp 0.8)")
   print("  /tokens <value> - Set max tokens (e.g., /tokens 150)")
+  print("  /clear         - Clear conversation history")
   print("  /quit or /exit - Exit the chat")
   print("="*60 + "\n")
 
@@ -98,6 +109,10 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
         if cmd in ['/quit', '/exit']:
           print("\nGoodbye!")
           break
+        elif cmd == '/clear':
+          conversation_history.clear()
+          print("Conversation history cleared")
+          continue
         elif cmd == '/temp' and len(parts) == 2:
           try:
             current_temp = float(parts[1])
@@ -121,7 +136,29 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
           continue
 
       # Generate response
-      token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, user_input)
+      if use_instruction_format:
+        # Build prompt with conversation history
+        conversation_history.append({"role": "user", "content": user_input})
+
+        # Format with instruction tokens
+        prompt_parts = []
+        for msg in conversation_history:
+          if msg["role"] == "user":
+            prompt_parts.append(f"<|user|>\n{msg['content']}")
+          else:
+            prompt_parts.append(f"<|assistant|>\n{msg['content']}")
+
+        # Add the assistant token to prompt the response
+        prompt_parts.append("<|assistant|>")
+        prompt_text = "\n".join(prompt_parts)
+
+        # Encode with special tokens allowed
+        ids = gpt_tokenizer.encode(prompt_text, allowed_special=SPECIAL_TOKENS)
+        token_ids = jnp.expand_dims(jnp.array(ids, dtype=jnp.int32), axis=0)
+      else:
+        # Standard format (no instruction tokens)
+        ids = gpt_tokenizer.encode(user_input, allowed_special={"<|endoftext|>"})
+        token_ids = jnp.expand_dims(jnp.array(ids, dtype=jnp.int32), axis=0)
 
       print("\nGenerating", end="", flush=True)
       rng, gen_rng = jax.random.split(rng)
@@ -129,8 +166,36 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
 
       generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
 
+      # Extract only the new response (after the prompt)
+      if use_instruction_format:
+        # Remove the prompt from the generated text
+        prompt_text_decoded = tokenizer.token_ids_to_text(gpt_tokenizer, token_ids)
+        if generated_text.startswith(prompt_text_decoded):
+          response = generated_text[len(prompt_text_decoded):].strip()
+        else:
+          response = generated_text
+
+        # Stop at next special token or end
+        for stop_token in ["<|user|>", "<|assistant|>", "<|endoftext|>"]:
+          if stop_token in response:
+            response = response[:response.index(stop_token)].strip()
+            break
+
+        # Add to conversation history
+        conversation_history.append({"role": "assistant", "content": response})
+
+        # Trim history if it gets too long (keep last N exchanges)
+        max_history_exchanges = 5
+        if len(conversation_history) > max_history_exchanges * 2:
+          conversation_history = conversation_history[-(max_history_exchanges * 2):]
+      else:
+        # For non-instruction format, also strip <|endoftext|> if present
+        response = generated_text
+        if "<|endoftext|>" in response:
+          response = response[:response.index("<|endoftext|>")].strip()
+
       print("\r" + " " * 20 + "\r", end="")  # Clear "Generating..."
-      print(f"Model: {generated_text.replace(chr(10), ' ')}\n")
+      print(f"Model: {response.replace(chr(10), ' ')}\n")
 
     except KeyboardInterrupt:
       print("\n\nGoodbye!")
@@ -150,6 +215,8 @@ def main():
            help='Sampling temperature (default: 0.7)')
   parser.add_argument('--max-tokens', type=int, default=100,
            help='Maximum tokens to generate (default: 100)')
+  parser.add_argument('--instruction-format', action='store_true',
+           help='Use instruction format with <|user|> and <|assistant|> tokens (for fine-tuned models)')
   args = parser.parse_args()
 
   # Check if checkpoint exists
@@ -200,7 +267,8 @@ def main():
   # Start chat loop
   chat_loop(gpt_model, params, gpt_tokenizer, model_config,
        temperature=args.temperature,
-       max_tokens=args.max_tokens)
+       max_tokens=args.max_tokens,
+       use_instruction_format=args.instruction_format)
 
 
 if __name__ == "__main__":
