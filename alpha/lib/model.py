@@ -67,7 +67,7 @@ class GPTModel(nn.Module):
     out = self.layer_norm(out)
     return self.output_proj(out)
 
-  def compute_loss(self, params, inputs, targets, dropout_rng=None, train=True):
+  def compute_loss(self, params, inputs, targets, dropout_rng=None, train=True, ignore_index=-100):
     """Compute cross-entropy loss for language modeling.
 
     Args:
@@ -76,6 +76,7 @@ class GPTModel(nn.Module):
       targets: Target token IDs [batch_size, seq_len]
       dropout_rng: Random key for dropout (only needed when train=True)
       train: Whether in training mode (enables dropout)
+      ignore_index: Target value to ignore in loss computation (default: -100)
 
     Returns:
       Loss scalar value
@@ -87,9 +88,19 @@ class GPTModel(nn.Module):
     # Flatten batch and sequence dimensions
     logits_flat = logits.reshape(-1, logits.shape[-1])
     targets_flat = targets.reshape(-1)
-    # Compute cross-entropy loss
+
+    # Create mask for valid targets (ignore ignore_index tokens)
+    valid_mask = targets_flat != ignore_index
+
+    # Compute cross-entropy loss only for valid targets
     loss = optax.softmax_cross_entropy_with_integer_labels(logits_flat, targets_flat)
-    return jnp.mean(loss)
+
+    # Apply mask and compute mean only over valid tokens
+    masked_loss = jnp.where(valid_mask, loss, 0.0)
+    num_valid = jnp.sum(valid_mask)
+
+    # Avoid division by zero
+    return jnp.where(num_valid > 0, jnp.sum(masked_loss) / num_valid, 0.0)
 
   def count_trainable_parameters(self, params) -> tuple[int, float]:
     """Count trainable parameters excluding token_embed and output_proj.

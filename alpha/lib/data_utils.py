@@ -1,16 +1,17 @@
 """Data utilities for loading and processing datasets."""
 
+import json
 import os
 import jax.numpy as jnp
 import numpy as np
 from datasets import Dataset, load_dataset
 
 
-def get_data(source="local", dataset_name=None, split="train", text_field="text"):
+def get_data(source, dataset_name=None, split="train", text_field="text"):
   """Load and return the dataset.
 
   Args:
-    source: Either "local" for local file or "huggingface" for HF datasets
+    source: one of "the-verdict", "instructions", "huggingface" for HF datasets
     dataset_name: Name of HuggingFace dataset (e.g., "wikipedia", "wikitext")
     split: Dataset split to use (e.g., "train", "validation", "test")
     text_field: Name of the text field in the dataset (default: "text")
@@ -18,7 +19,7 @@ def get_data(source="local", dataset_name=None, split="train", text_field="text"
   Returns:
     Raw text string or streaming dataset metadata dict
   """
-  if source == "local":
+  if source == "the-verdict":
     # Get the directory where this file is located
     current_dir = os.path.dirname(os.path.abspath(__file__))
     data_path = os.path.join(current_dir, '../data/the-verdict.txt')
@@ -26,8 +27,16 @@ def get_data(source="local", dataset_name=None, split="train", text_field="text"
     with open(data_path, 'r', encoding="utf-8") as f:
       raw_text = f.read()
     print('Total number of characters', len(raw_text))
-    return raw_text
+    return {"type": "file", "raw_text": raw_text}
+  elif source == "instructions":
+    # Get the directory where this file is located
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    data_path = os.path.join(current_dir, '../data/instruction-data.json')
 
+    with open(data_path, 'r', encoding="utf-8") as f:
+      data = json.load(f)
+    print('Total number of intructions', len(data))
+    return {"type": "instructions", "data": data}
   elif source == "huggingface":
     if dataset_name is None:
       raise ValueError("dataset_name must be provided when source='huggingface'")
@@ -121,34 +130,7 @@ def _get_streaming_dataset(dataset_stream, tokenizer, max_length, batch_size, st
   return batch_generator()
 
 
-def get_dataset(text_data, tokenizer, max_length, batch_size, stride, train_ratio=0.9, repeat=False):
-  """Create dataset iterator from text data or streaming dataset.
-
-  Args:
-    text_data: Raw text string or streaming dataset metadata dict
-    tokenizer: Tokenizer to encode text
-    max_length: Maximum sequence length
-    batch_size: Number of sequences per batch
-    stride: Stride for sliding window
-    train_ratio: Ratio for train/val split (only used for local text files)
-    repeat: If True, loop infinitely through dataset (for training)
-
-  Returns:
-    Iterator yielding batches
-  """
-  # Check if text_data is a streaming dataset or raw text
-  if isinstance(text_data, dict) and text_data.get("type") == "streaming":
-    # Handle streaming datasets
-    return _get_streaming_dataset(
-      text_data["dataset"],
-      tokenizer,
-      max_length,
-      batch_size,
-      stride,
-      text_data["text_field"],
-      repeat=repeat
-    )
-
+def _get_file_dataset(text_data: str, tokenizer, max_length, batch_size, stride, train_ratio, repeat):
   # Handle raw text (local files) - use train_ratio for split
   split_idx = int(train_ratio * len(text_data))
   split_text = text_data[:split_idx] if train_ratio < 1.0 else text_data
@@ -180,7 +162,7 @@ def get_dataset(text_data, tokenizer, max_length, batch_size, stride, train_rati
   num_sequences = len(ds)
   print(f"Dataset info: {num_sequences} sequences")
 
-  # Determine if we should drop incomplete batches
+  # We can drop if at least we have one complete batch.
   drop_last = num_sequences >= batch_size
 
   def prepare_iterator(ds, shuffle, repeat, drop_last):
@@ -208,6 +190,156 @@ def get_dataset(text_data, tokenizer, max_length, batch_size, stride, train_rati
     print(f"  ⚠️  WARNING: Only {num_sequences} sequences, less than batch_size={batch_size}")
 
   return iterator
+
+
+def _get_finetuning_dataset(data: list[dict], tokenizer, max_length, batch_size, repeat=False,
+                            invalid_token=-100):
+  def format_input(example):
+    output = f"<|user|>\n{example["instruction"]} {example["input"]}\n<|assistant|>\n{example["output"]}"
+    return output
+
+  def pad_sequence(example_token_ids: list[list]) -> tuple[list, list]:
+    if not example_token_ids:
+      return [], []
+    input_token_ids, target_token_ids = [], []
+    max_seq_len = max(len(ids) for ids in example_token_ids)
+    for token_ids in example_token_ids:
+      token_ids = np.array(token_ids)
+      if len(token_ids) < max_seq_len:
+        token_ids = np.pad(token_ids, (0, max_seq_len - len(token_ids)),
+                           constant_values=tokenizer.eot_token)
+      input_token_ids.append(token_ids[:-1])
+      target_token_ids.append(token_ids[1:])
+    return input_token_ids, target_token_ids
+
+  _SPECIAL_TOKENS = {"<|user|>", "<|assistant|>", "<|endoftext|>"}
+  def sliding_example_generator():
+    example_token_ids = []
+    for example in data:
+      token_ids = tokenizer.encode(
+        format_input(example), allowed_special=_SPECIAL_TOKENS)
+      token_ids = token_ids + [tokenizer.eot_token]
+      example_token_ids.append(token_ids)
+
+      if len(example_token_ids) >= batch_size:
+        # Padding and yield batch
+        input_token_ids, target_token_ids = pad_sequence(example_token_ids)
+        # Mask beyond end of sequence with invalid_token for each sequence
+        for i, target_seq in enumerate(target_token_ids):
+          eot_positions = np.where(target_seq == tokenizer.eot_token)[0]
+          if len(eot_positions) > 0:
+            first_eot = eot_positions[0]
+            target_token_ids[i][first_eot + 1:] = invalid_token
+        example_token_ids = []
+        yield {
+          "inputs": np.array(input_token_ids[:max_length]),
+          "targets": np.array(target_token_ids[:max_length])
+        }
+    if example_token_ids:
+      input_token_ids, target_token_ids = pad_sequence(example_token_ids)
+      # Mask beyond end of sequence with invalid_token for each sequence
+      for i, target_seq in enumerate(target_token_ids):
+        eot_positions = np.where(target_seq == tokenizer.eot_token)[0]
+        if len(eot_positions) > 0:
+          first_eot = eot_positions[0]
+          target_token_ids[i][first_eot + 1:] = invalid_token
+      yield {
+        "inputs": np.array(input_token_ids[:max_length]),
+        "targets": np.array(target_token_ids[:max_length])
+      }
+
+  ds = Dataset.from_generator(sliding_example_generator)
+
+  num_sequences = len(ds)
+  print(f"Dataset info: {num_sequences} sequences")
+
+  def prepare_iterator(ds, shuffle, repeat):
+    if shuffle:
+      ds = ds.shuffle(seed=42)
+
+    ds_batched = ds
+    ds_batched = ds_batched.with_format("numpy")
+
+    if repeat:
+      def infinite_generator():
+        while True:
+          for batch in ds_batched:
+            yield batch
+      return infinite_generator()
+    else:
+      return iter(ds_batched)
+
+  iterator = prepare_iterator(ds, shuffle=repeat, repeat=repeat)
+
+  if num_sequences == 0:
+    print(f"  ⚠️  WARNING: No sequences generated!")
+    print(f"  Requires at least {max_length + 1} tokens.")
+  elif num_sequences < batch_size:
+    print(f"  ⚠️  WARNING: Only {num_sequences} sequences, less than batch_size={batch_size}")
+
+  return iterator
+
+
+def get_dataset(text_data: dict, tokenizer, max_length, batch_size, stride,
+                train_ratio=0.9, repeat=False):
+  """Create dataset iterator from text data or streaming dataset.
+
+  Args:
+    text_data: a dictionary with 'type' {'file', 'streaming', 'instructions'}
+    tokenizer: Tokenizer to encode text
+    max_length: Maximum sequence length
+    batch_size: Number of sequences per batch
+    stride: Stride for sliding window
+    train_ratio: Ratio for train/val split (only used for local text files)
+    repeat: If True, loop infinitely through dataset (for training)
+
+  Returns:
+    Iterator yielding batches
+  """
+  # Check if text_data is a streaming dataset or raw text
+  if text_data.get("type") == "streaming":
+    # Handle streaming datasets
+    return _get_streaming_dataset(
+      text_data["dataset"],
+      tokenizer,
+      max_length,
+      batch_size,
+      stride,
+      text_data["text_field"],
+      repeat=repeat
+    )
+  elif text_data.get("type") == "file":
+    return _get_file_dataset(
+      text_data["raw_text"],
+      tokenizer,
+      max_length,
+      batch_size,
+      stride,
+      train_ratio,
+      repeat=repeat
+    )
+  elif text_data.get("type") == "train_instructions":
+    # Handle raw text (local files) - use train_ratio for split
+    assert 0.0 <= train_ratio < 1.0, "train_ratio must be in [0.0, 1.0) for validation split"
+    split_idx = int(train_ratio * len(text_data["data"]))
+    train_split = text_data["data"][:split_idx] if train_ratio < 1.0 else text_data["data"]
+    return _get_finetuning_dataset(
+      train_split,
+      tokenizer,
+      max_length,
+      batch_size,
+      repeat=repeat)
+  elif text_data.get("type") == "val_instructions":
+    # Handle raw text (local files) - use train_ratio for split
+    assert 0.0 <= train_ratio < 1.0, "train_ratio must be in [0.0, 1.0) for validation split"
+    split_idx = int(1.0 - train_ratio * len(text_data["data"]))
+    val_split = text_data["data"][:split_idx] if train_ratio < 1.0 else text_data["data"]
+    return _get_finetuning_dataset(
+      val_split,
+      tokenizer,
+      max_length,
+      batch_size,
+      repeat=False)
 
 
 def ds_as_jax(dataset_iterator):

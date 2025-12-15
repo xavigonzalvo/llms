@@ -19,13 +19,56 @@ from lib import model_configs
 from lib import mask_utils
 
 
-def load_validation_data():
-  """Load validation data from the-verdict.txt file.
+def load_data(config, gpt_tokenizer) -> tuple:
+  task_name = config['task_name']
 
-  Returns:
-    Validation data dict suitable for get_dataset()
-  """
-  return data_utils.get_data(source='local')
+  if task_name == 'train':
+    assert config['mixture_config'] is not None
+    # Mixture mode: train on multiple datasets
+    print(f"Using mixture mode with config: {config['mixture_config']}")
+    train_iter = data_utils_mixture.get_mixture_dataset(
+      config_path=config['mixture_config'],
+      tokenizer=gpt_tokenizer,
+      max_length=config['max_length'],
+      batch_size=config['batch_size'],
+      stride=config['stride'],
+      seed=config['mixture_seed']
+    )
+  elif task_name == 'train_test':
+    print("Loading training data from local file...")
+    train_data = data_utils.get_data(source='the-verdict')
+    train_iter = data_utils.get_dataset(
+      train_data, gpt_tokenizer, config['max_length'],
+      config['batch_size'], config['stride'],
+      train_ratio=config['train_ratio'], repeat=True)
+    train_iter = data_utils.ds_as_jax(train_iter)
+  elif task_name == 'instruction_tuning':
+    print("Loading instruction tuning data from local file...")
+    data = data_utils.get_data(source='instructions')
+    data['type'] = 'train_instructions'  # Use training split for val
+    train_iter = data_utils.get_dataset(
+      data, gpt_tokenizer, config['max_length'],
+      config['batch_size'], config['stride'],
+      train_ratio=config['train_ratio'], repeat=True)
+    train_iter = data_utils.ds_as_jax(train_iter)
+    # Validation data.
+    data['type'] = 'val_instructions'  # Use training split for val
+    val_iter = data_utils.get_dataset(
+      data, gpt_tokenizer, config['max_length'],
+      config['batch_size'], config['stride'],
+      train_ratio=config['train_ratio'], repeat=True)
+    val_iter = data_utils.ds_as_jax(val_iter)
+
+  if task_name in ['train', 'train_test']:
+    # Always use the-verdict.txt for validation
+    print("Loading validation data from the-verdict.txt...")
+    val_data = data_utils.get_data(source='the-verdict')
+    val_iter = data_utils.get_dataset(
+      val_data, gpt_tokenizer, config['max_length'],
+      config['batch_size'], config['stride'], repeat=False)
+    return train_iter, data_utils.ds_as_jax(val_iter)
+  elif task_name == 'instruction_tuning':
+    return train_iter, val_iter
 
 
 def save_checkpoint(checkpoint_dir, step, state, metrics):
@@ -153,14 +196,16 @@ def main():
                       help='Maximum sequence length (default: 32)')
   parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
                       help='Model name/config to use (default: gpt-124m-short-context)')
-  parser.add_argument('--dataset-name', type=str, default='the-verdict',
-                      help='Dataset name: "the-verdict" for local file, or HuggingFace dataset name (e.g., wikipedia, wikitext, openwebtext) (default: the-verdict)')
+  parser.add_argument('--task-name', type=str, default='train',
+                      help='Task name (train, instruction_tuning) for data loading (default: train)')
   parser.add_argument('--train-split', type=str, default='train',
                       help='Training dataset split (default: train)')
   parser.add_argument('--text-field', type=str, default='text',
                       help='Name of text field in HuggingFace dataset (default: text)')
   parser.add_argument('--resume-from', type=str, default=None,
                       help='Path to checkpoint file to resume training from (default: None)')
+  parser.add_argument('--load-from', type=str, default=None,
+                      help='Path to checkpoint file to load model parameters from (does not resume training state) (default: None)')
   parser.add_argument('--mixture-config', type=str, default=None,
                       help='Path to mixture config JSON file. If provided, trains on mixture of datasets (default: None)')
   parser.add_argument('--mixture-seed', type=int, default=42,
@@ -194,10 +239,11 @@ def main():
     'model_name': args.model_name,
     'checkpoint_dir': args.checkpoint_dir,
     'stride': model_config['context_length'],
-    'dataset_name': args.dataset_name,
+    'task_name': args.task_name,
     'train_split': args.train_split,
     'text_field': args.text_field,
     'resume_from': args.resume_from,
+    'load_from': args.load_from,
     'mixture_config': args.mixture_config,
     'mixture_seed': args.mixture_seed,
     'stats_every': args.stats_every,
@@ -213,57 +259,12 @@ def main():
 
   # Load dataset
   print("\nLoading dataset...")
-
-  # Check if using mixture mode
-  if config['mixture_config'] is not None:
-    # Mixture mode: train on multiple datasets
-    print(f"Using mixture mode with config: {config['mixture_config']}")
-    train_iter = data_utils_mixture.get_mixture_dataset(
-      config_path=config['mixture_config'],
-      tokenizer=gpt_tokenizer,
-      max_length=config['max_length'],
-      batch_size=config['batch_size'],
-      stride=config['stride'],
-      seed=config['mixture_seed']
-    )
-  else:
-    # Single dataset mode (original behavior)
-    # Determine if dataset is local or HuggingFace based on name
-    if config['dataset_name'] == 'the-verdict':
-      # Local file: the-verdict.txt
-      print("Loading training data from local file...")
-      train_data = data_utils.get_data(source='local')
-      train_iter = data_utils.get_dataset(
-        train_data, gpt_tokenizer, config['max_length'],
-        config['batch_size'], config['stride'],
-        train_ratio=config['train_ratio'], repeat=True)
-    else:
-      # HuggingFace dataset
-      print(f"Loading training data from HuggingFace dataset: {config['dataset_name']}...")
-      train_data = data_utils.get_data(
-        source='huggingface',
-        dataset_name=config['dataset_name'],
-        split=config['train_split'],
-        text_field=config['text_field']
-      )
-      train_iter = data_utils.get_dataset(
-        train_data, gpt_tokenizer, config['max_length'],
-        config['batch_size'], config['stride'], repeat=True)
-
-    # Wrap iterators to convert to JAX arrays
-    train_iter = data_utils.ds_as_jax(train_iter)
-
-  # Always use the-verdict.txt for validation
-  print("Loading validation data from the-verdict.txt...")
-  val_data = load_validation_data()
-  val_iter = data_utils.get_dataset(
-    val_data, gpt_tokenizer, config['max_length'],
-    config['batch_size'], config['stride'], repeat=False)
+  train_iter, val_iter = load_data(config, gpt_tokenizer)
 
   # Cache validation batches for efficient evaluation
   print("Caching validation batches...")
   val_batches = []
-  for val_inputs, val_targets in data_utils.ds_as_jax(val_iter):
+  for val_inputs, val_targets in val_iter:
     val_batches.append((val_inputs, val_targets))
   print(f"Cached {len(val_batches)} validation batches")
 
@@ -274,8 +275,13 @@ def main():
   print("\nInitializing model...")
   gpt_model = model.GPTModel(model_config)
 
+  # Check for mutually exclusive checkpoint loading options
+  if config['resume_from'] is not None and config['load_from'] is not None:
+    raise ValueError("Cannot specify both --resume-from and --load-from. Use --resume-from to resume training or --load-from to only load model parameters.")
+
   # Load checkpoint if resuming
   checkpoint_data = None
+  load_params_only = None
   start_step = 0
   if config['resume_from'] is not None:
     checkpoint_step, checkpoint_params, checkpoint_metrics = load_checkpoint(config['resume_from'])
@@ -283,6 +289,10 @@ def main():
     start_step = checkpoint_step
     print(f"Resuming from step {start_step}")
     print(f"Adjusting learning rate schedule for remaining {config['train_steps'] - start_step} steps")
+  elif config['load_from'] is not None:
+    _, checkpoint_params, _ = load_checkpoint(config['load_from'])
+    load_params_only = checkpoint_params
+    print(f"Loaded model parameters from checkpoint (training starts from step 0)")
 
   # Create learning rate schedule: warmup + cosine decay
   # Adjust schedule based on starting step
@@ -353,6 +363,22 @@ def main():
 
     print(f"Loaded checkpoint from step {checkpoint_step}")
     print(f"Optimizer state reset (momentum cleared)")
+  elif load_params_only is not None:
+    # Create fresh training state
+    state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
+
+    # Load only the parameters
+    state = state.replace(params=load_params_only)
+
+    # Initialize metrics storage
+    metrics = {
+      'steps': [],
+      'train_loss': [],
+      'val_loss': [],
+      'learning_rate': []
+    }
+
+    print(f"Loaded model parameters only (fresh optimizer and metrics)")
   else:
     # Create fresh training state
     state, buffers = create_train_state(init_rng, gpt_model, model_config, optimizer)
