@@ -1,20 +1,31 @@
 {
   "sources": [
     {
-      "name": "wikipedia",
-      "dataset": "wikimedia/wikipedia",
+      "name": "fineweb_edu",
+      "dataset": "HuggingFaceFW/fineweb-edu",
+      "config_name": "CC-MAIN-2024-10",
+      "split": "train",
+      "text_field": "text",
+      "weight": 0.45,
+      "note": "Educational-quality web text - broad register, main corpus"
+    },
+    {
+      "name": "cosmopedia",
+      "dataset": "HuggingFaceTB/smollm-corpus",
+      "config_name": "cosmopedia-v2",
       "split": "train",
       "text_field": "text",
       "weight": 0.3,
-      "note": "Wikipedia articles - factual knowledge"
+      "note": "Synthetic textbooks, stories and how-tos - explanatory register the instruction-tuning stage builds on"
     },
     {
-      "name": "fineweb",
-      "dataset": "HuggingFaceFW/fineweb",
+      "name": "wikipedia",
+      "dataset": "wikimedia/wikipedia",
+      "config_name": "20231101.en",
       "split": "train",
       "text_field": "text",
-      "weight": 0.2,
-      "note": "fineweb dataset - high quality web text"
+      "weight": 0.25,
+      "note": "Factual knowledge, deliberately capped - encyclopedic register only"
     }
   ]
 }
