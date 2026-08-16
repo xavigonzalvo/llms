@@ -24,7 +24,9 @@ def load_data(config, gpt_tokenizer) -> tuple:
 
   if task_name == 'train':
     assert config['mixture_config'] is not None
-    # Mixture mode: train on multiple datasets
+    # Mixture mode: train on multiple datasets, validate on a slice of the
+    # same mixture. The two calls share the config, fraction and seed, which
+    # is what makes them disjoint -- see data_utils_mixture.holdout_bucket.
     print(f"Using mixture mode with config: {config['mixture_config']}")
     train_iter = data_utils_mixture.get_mixture_dataset(
       config_path=config['mixture_config'],
@@ -32,8 +34,24 @@ def load_data(config, gpt_tokenizer) -> tuple:
       max_length=config['max_length'],
       batch_size=config['batch_size'],
       stride=config['stride'],
+      seed=config['mixture_seed'],
+      holdout=data_utils_mixture.HOLDOUT_EXCLUDE,
+      holdout_fraction=config['holdout_fraction'],
+      holdout_seed=config['holdout_seed']
+    )
+    print("Loading validation data held out from the training mixture...")
+    val_batches = data_utils_mixture.get_holdout_batches(
+      config_path=config['mixture_config'],
+      tokenizer=gpt_tokenizer,
+      max_length=config['max_length'],
+      batch_size=config['batch_size'],
+      stride=config['stride'],
+      num_batches=config['val_batches'],
+      holdout_fraction=config['holdout_fraction'],
+      holdout_seed=config['holdout_seed'],
       seed=config['mixture_seed']
     )
+    return train_iter, val_batches
   elif task_name == 'train_test':
     print("Loading training data from local file...")
     train_data = data_utils.get_data(source='the-verdict')
@@ -59,8 +77,8 @@ def load_data(config, gpt_tokenizer) -> tuple:
       train_ratio=config['train_ratio'], repeat=True)
     val_iter = data_utils.ds_as_jax(val_iter)
 
-  if task_name in ['train', 'train_test']:
-    # Always use the-verdict.txt for validation
+  if task_name == 'train_test':
+    # The smoke-test task trains and validates on the same tiny local file.
     print("Loading validation data from the-verdict.txt...")
     val_data = data_utils.get_data(source='the-verdict')
     val_iter = data_utils.get_dataset(
@@ -210,6 +228,14 @@ def main():
                       help='Path to mixture config JSON file. If provided, trains on mixture of datasets (default: None)')
   parser.add_argument('--mixture-seed', type=int, default=42,
                       help='Random seed for mixture sampling (default: 42)')
+  parser.add_argument('--val-batches', type=int, default=20,
+                      help='Batches in the held-out validation set for --task-name train (default: 20)')
+  parser.add_argument('--holdout-fraction', type=float,
+                      default=data_utils_mixture.DEFAULT_HOLDOUT_FRACTION,
+                      help='Fraction of mixture documents held out of training for validation (default: %(default)s)')
+  parser.add_argument('--holdout-seed', type=int,
+                      default=data_utils_mixture.DEFAULT_HOLDOUT_SEED,
+                      help='Seed selecting which documents are held out; changing it changes the validation set (default: %(default)s)')
   parser.add_argument('--stats-every', type=int, default=2000,
                       help='Print mixture statistics every N steps (default: 2000)')
   parser.add_argument('--gradient-accumulation-steps', type=int, default=1,
@@ -246,6 +272,9 @@ def main():
     'load_from': args.load_from,
     'mixture_config': args.mixture_config,
     'mixture_seed': args.mixture_seed,
+    'val_batches': args.val_batches,
+    'holdout_fraction': args.holdout_fraction,
+    'holdout_seed': args.holdout_seed,
     'stats_every': args.stats_every,
     'gradient_accumulation_steps': args.gradient_accumulation_steps,
     'logdir': args.logdir,

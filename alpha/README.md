@@ -23,6 +23,7 @@ alpha/
 ├── trainer.py                    # entry point: pretraining + instruction tuning
 ├── chat_jax.py                   # interactive chat/completion from a checkpoint
 ├── generate_trainer_call.py      # emits a full trainer.py command from a token budget
+├── check_mixture.py              # dry-run a mixture config before training on it
 ├── convert_hf_gpt2_to_jax.py     # HF GPT-2 weights -> this repo's checkpoint format
 ├── plot_training.py              # loss/perplexity curves from checkpoint metrics
 ├── mixture_config_large.json     # dataset mixture used for the 124M pretraining run
@@ -33,10 +34,10 @@ alpha/
 │   ├── model_configs.py          # gpt-test / gpt-124m-short-context / gpt-124m
 │   ├── tokenizer.py              # tiktoken gpt2 + JIT/scan-based generator
 │   ├── data_utils.py             # the-verdict, instruction data, HF streaming
-│   ├── data_utils_mixture.py     # weighted sampling across multiple streaming datasets
+│   ├── data_utils_mixture.py     # weighted sampling + train/val document split across streams
 │   └── mask_utils.py             # AdamW weight-decay mask (no decay on bias/LN/embeddings)
 ├── data/
-│   ├── the-verdict.txt           # tiny corpus for smoke tests + fixed validation set
+│   ├── the-verdict.txt           # tiny corpus for smoke tests (train_test task)
 │   └── instruction-data.json     # instruction/input/output triples for fine-tuning
 ├── generation_evaluation/        # generate samples to JSON, then compare (optionally LLM-judged)
 ├── experiments/                  # one-off investigations, not part of the training path
@@ -108,7 +109,7 @@ both numerator and denominator, which is what makes instruction padding masking 
 
 | task | training data | validation data |
 |---|---|---|
-| `train` | weighted mixture of HF streaming datasets (`--mixture-config`, required) | `data/the-verdict.txt` |
+| `train` | weighted mixture of HF streaming datasets (`--mixture-config`, required) | held-out slice of the same mixture |
 | `train_test` | `data/the-verdict.txt` (first `--train-ratio`) | `data/the-verdict.txt` |
 | `instruction_tuning` | `data/instruction-data.json` (first `--train-ratio`) | slice of the same file |
 
@@ -116,9 +117,46 @@ both numerator and denominator, which is what makes instruction padding masking 
 dataset with a weight; per batch a source is drawn from the normalized weights, tokenized into a
 per-source buffer, and sliced into `max_length` windows with `stride` (the trainer sets
 `stride = context_length`, i.e. non-overlapping windows). Exhausted sources restart.
-`--stats-every` prints per-source document, token and batch shares. The run in
-[mixture_config_large.json](mixture_config_large.json) is Wikipedia (0.3) + FineWeb (0.2),
-renormalized to 60/40.
+`--stats-every` prints per-source document, token and batch shares.
+[mixture_config_large.json](mixture_config_large.json) is FineWeb-Edu (0.45) + Cosmopedia-v2 (0.30)
++ Wikipedia (0.25), chosen to cover three registers a 124M model otherwise never sees together:
+filtered web text, explanatory prose written for a reader (textbooks, stories, how-tos — the
+register instruction tuning builds on), and encyclopedic fact. Wikipedia is deliberately capped;
+weighting it higher makes the model write like an article lede and gives the short instruction
+tuning stage a register it has to undo.
+
+Dry-run a mixture before spending a GPU on it with
+[check_mixture.py](check_mixture.py), which draws one sequence from *every* source (not just the
+heavily weighted ones), decodes it so you can see what the model would actually read, then runs the
+real batch iterator and reports throughput and the realized mixture. Exits non-zero on failure.
+
+```bash
+python check_mixture.py mixture_config_large.json          # defaults to 5 batches
+python check_mixture.py mixture_config_large.json --batches 100
+```
+
+**Mixture holdout.** `--task-name train` validates on a slice of the mixture it trains on. Each
+document is assigned to the training or the validation side by a hash of its *text*
+(`data_utils_mixture.holdout_bucket`), so the split is the same in every process and survives
+shuffling, shard reordering and iterator restarts — the training iterator is built with
+`holdout='exclude'` and the validation set with `holdout='only'`, over the same config, fraction
+and seed, which makes them disjoint by construction rather than by convention.
+`--holdout-fraction` (default 0.01) sets the size of the held-out slice and `--holdout-seed`
+selects which documents land in it; changing either changes the validation set, so a val loss is
+only comparable to another run's at the same two values.
+
+The validation set is materialized once at startup: `--val-batches` (default 20) batches, drawn
+with shuffling off so the same batches are evaluated at every step and reproduce across runs, and
+apportioned across sources by weight rather than sampled — so its mixture matches the training
+mixture exactly instead of drifting a few points at a couple hundred draws. Building it costs one
+scan of roughly `1 / holdout-fraction` documents per kept document, which is a startup cost of
+under a minute at the defaults. `check_mixture.py --holdout only` shows what it is drawn from.
+
+A source must also give `config_name` whenever its dataset publishes more than one config —
+`wikimedia/wikipedia` is hundreds of per-language dumps and `HuggingFaceFW/fineweb` is 114
+snapshots, so the dataset id alone does not say what a run trained on. The name is checked against
+the hub when the config file is read, so a missing or mistyped one fails in the first second rather
+than after the datasets are opened; if the hub is unreachable the check warns and the run proceeds.
 
 **Instruction format** ([lib/data_utils.py](lib/data_utils.py) → `_get_finetuning_dataset`):
 
@@ -260,8 +298,10 @@ folder — they resolve paths relative to the working directory, not the script.
 | `checkpoints_large` | Wikipedia + FineWeb mixture, 512 ctx | 390,626 | 3.566 | 4.192 | 4.167 |
 | `checkpoints_large_instructions` | instruction-data.json (from the above) | 251 | 0.211 | 0.198 | 0.198 |
 
-Validation for the pretraining run is `the-verdict.txt` — a fixed, out-of-distribution literary
-text, so the number is a stable relative tracker rather than a mixture-held-out loss.
+Validation for `checkpoints_large` above was `the-verdict.txt` — a fixed, out-of-distribution
+literary text, so those numbers are a relative tracker, not a held-out loss, and are **not
+comparable** to runs after the mixture holdout landed, which report loss on unseen documents from
+the training distribution itself (expect a lower number on the same model).
 See [release_weights/README.md](release_weights/README.md) for the exact command behind each
 released checkpoint.
 
@@ -273,6 +313,15 @@ Things that are true of the code today, kept here so they aren't rediscovered la
   as `int(1.0 - train_ratio * len(data))`, which for 1100 examples at `train_ratio=0.9` is a
   negative index — the "validation" set ends up being the *first* ~111 examples, which are also
   in the training split. The 0.198 val loss above should be read as a training-fit number.
+- **The mixture holdout splits documents, not content.** Two sources carrying the *same* text
+  hash identically and land on the same side, which is what you want — but a near-duplicate
+  (a mirrored Wikipedia article reworded in a web crawl) differs by one byte and can land on the
+  other side, so the val loss is optimistic to whatever extent the corpora overlap. Nothing
+  dedupes across sources.
+- **The validation set comes from the head of the stream.** It is built with shuffling off so it
+  reproduces, which makes it a random-by-hash subset of the first few thousand documents of shard
+  order rather than of the whole corpus. Fine where shards are homogeneous; it would skew on a
+  dataset sorted by date or quality.
 - **Token budgets ignore gradient accumulation.** `generate_trainer_call.py` computes
   `steps = total_tokens / (batch_size * max_length)`, but each step consumes
   `gradient_accumulation_steps` micro-batches — so a "2B token" run with accumulation 4 actually

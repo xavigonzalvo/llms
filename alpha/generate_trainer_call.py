@@ -15,7 +15,7 @@ import argparse
 # Default training configuration
 # Modify these parameters as needed for your training runs
 # Number of checkpoints to create during training
-NUM_CHECKPOINTS = 50
+NUM_CHECKPOINTS = 5
 
 # Number of evaluation/stats points during training
 NUM_EVAL_STATS_POINTS = 100
