@@ -1,8 +1,15 @@
 """
 Verify that the weight decay mask is applied correctly.
 """
+import sys
+from pathlib import Path
+
 import jax
 import jax.numpy as jnp
+
+# Add parent directory to path to import lib
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
 from lib import model
 from lib import model_configs
 

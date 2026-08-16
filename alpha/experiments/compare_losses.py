@@ -108,7 +108,7 @@ def main():
   pytorch_checkpoint_path = Path(args.pytorch_checkpoint)
   if not pytorch_checkpoint_path.exists():
     print(f"Error: PyTorch checkpoint not found at {pytorch_checkpoint_path}")
-    print("Please run: python torch/gpt_train.py")
+    print("Please run: python experiments/torch_trainer/gpt_train.py")
     return
 
   pytorch_metrics = load_pytorch_metrics(pytorch_checkpoint_path)
