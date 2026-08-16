@@ -18,6 +18,7 @@ from datasets import Dataset
 
 from lib import data_utils_mixture
 from lib.data_utils_mixture import MixtureDataset, MixtureDatasetConfig
+from lib.stats_logger import StatsLogger, read_stats
 from lib.tokenizer import get_tokenizer
 
 
@@ -877,3 +878,42 @@ class TestHoldoutBatches:
     with pytest.raises(ValueError, match="must be positive"):
       self.batches(config_path, tokenizer, num_batches=num_batches,
                    batch_size=batch_size)
+
+
+class TestStatsLogging:
+  """get_stats() feeds the stats file, which feeds the viewer's source table.
+
+  The fields are a contract across three files, so it is checked against a real
+  mixture rather than a hand-written dict.
+  """
+
+  # Every key the viewer reads out of a logged source record.
+  VIEWER_FIELDS = {'docs_read', 'docs_skipped', 'tokens_read',
+                   'sequences_generated', 'trained_tokens', 'actual_weight',
+                   'target_weight', 'buffer_size', 'epoch'}
+
+  def test_logged_stats_round_trip(self, build, tmp_path):
+    dataset = build([
+      ("a", 0.75, [f"alpha document {i} " * 40 for i in range(20)]),
+      ("b", 0.25, [f"beta document {i} " * 40 for i in range(20)]),
+    ], max_length=16, batch_size=4)
+    take(dataset, 25)
+
+    path = tmp_path / 'run' / 'stats.jsonl'
+    with StatsLogger(path, total_steps=25) as logger:
+      logger.log_sources(25, dataset.get_stats(),
+                         batches=dataset.batches_generated)
+
+    record = read_stats(path)['sources'][0]
+    assert record['step'] == 25
+    assert record['batches'] == dataset.batches_generated == 25
+    assert set(record['sources']) == {"a", "b"}
+
+    for name, stats in record['sources'].items():
+      assert self.VIEWER_FIELDS <= set(stats), f"{name} lost a field in the log"
+      assert stats['trained_tokens'] == stats['sequences_generated'] * 16
+      assert 0.0 <= stats['actual_weight'] <= 1.0
+
+    shares = [s['actual_weight'] for s in record['sources'].values()]
+    assert sum(shares) == pytest.approx(1.0)
+    assert record['sources']["a"]['target_weight'] == pytest.approx(0.75)

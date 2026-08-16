@@ -26,6 +26,7 @@ alpha/
 ├── check_mixture.py              # dry-run a mixture config before training on it
 ├── convert_hf_gpt2_to_jax.py     # HF GPT-2 weights -> this repo's checkpoint format
 ├── plot_training.py              # loss/perplexity curves from checkpoint metrics
+├── stats_viewer.py               # local web viewer for stats.jsonl (live charts + mixture state)
 ├── mixture_config_large.json     # dataset mixture used for the 124M pretraining run
 ├── lib/
 │   ├── attention.py              # CasualAttention, MultiHeadAttention (causal, batched)
@@ -35,7 +36,9 @@ alpha/
 │   ├── tokenizer.py              # tiktoken gpt2 + JIT/scan-based generator
 │   ├── data_utils.py             # the-verdict, instruction data, HF streaming
 │   ├── data_utils_mixture.py     # weighted sampling + train/val document split across streams
-│   └── mask_utils.py             # AdamW weight-decay mask (no decay on bias/LN/embeddings)
+│   ├── mask_utils.py             # AdamW weight-decay mask (no decay on bias/LN/embeddings)
+│   ├── stats_logger.py           # append-only JSONL stats log written during training
+│   └── stats_viewer.html         # the viewer page stats_viewer.py serves
 ├── data/
 │   ├── the-verdict.txt           # tiny corpus for smoke tests (train_test task)
 │   └── instruction-data.json     # instruction/input/output triples for fine-tuning
@@ -52,7 +55,7 @@ alpha/
 ```
 
 Checkpoint directories (`checkpoints_*/`) are gitignored; they hold `checkpoint_NNNN.pkl`,
-`checkpoint_final.pkl`, and TensorBoard event files.
+`checkpoint_final.pkl`, TensorBoard event files, and `stats.jsonl`.
 
 ## Setup
 
@@ -198,6 +201,12 @@ What the loop does:
   Note only *trainable params* are saved — buffers (the causal mask) are regenerated on load.
 - **TensorBoard** — with `--logdir`: train/val/best loss, LR, tokens/s, total tokens.
   `./make_tmux.sh` opens a tmux session with TensorBoard on port 6006 plus a work pane.
+- **Stats file** — `stats.jsonl` is written next to the TensorBoard logs (or in
+  `--checkpoint-dir` when there is no `--logdir`; `--stats-file` overrides, `--no-stats-file`
+  disables). One JSON object per line: a header with the total step count and the run config,
+  then losses/perplexity/LR/throughput at each eval, and the full mixture statistics every
+  `--stats-every` steps. This is what [stats_viewer.py](stats_viewer.py) reads — see
+  [Watching a run](#watching-a-run).
 
 Resuming:
 
@@ -247,6 +256,40 @@ Generation itself lives in [lib/tokenizer.py](lib/tokenizer.py) → `build_gener
 is padded to `context_length + max_new_tokens` once, and decoding runs as a single `jax.lax.scan`
 with a `dynamic_slice` window and `dynamic_update_slice` writes, so the whole loop is one JIT'd
 computation. `temperature=0.0` gives greedy decoding.
+
+## Watching a run
+
+[stats_viewer.py](stats_viewer.py) is a small local TensorBoard for the `stats.jsonl` files the
+trainer writes. Point it at a directory; it finds every stats file underneath and serves a page
+that polls while training runs:
+
+```bash
+python stats_viewer.py ./checkpoints_large        # http://127.0.0.1:6007/
+python stats_viewer.py . --port 8080 --open       # every run in the project, at once
+```
+
+It needs nothing outside the standard library — no TensorBoard, no matplotlib, and no unpickling
+of checkpoints, so it is safe to run against a directory that training is still writing to.
+
+The page shows:
+
+- **Progress** — one collapsed row per run: step against the run's total, a progress bar, current
+  val loss and ETA (extrapolated from recent step rate). Click it open for train/best loss, val
+  perplexity, tokens seen, tok/s, elapsed, and the run config as logged. What you leave open
+  stays open across refreshes.
+- **A chart per metric**, discovered from the file and grouped by name prefix (`loss/`,
+  `perplexity/`, `throughput/`, …), with EMA smoothing and a per-chart log-y toggle. Selecting
+  more than one run overlays them on the same charts.
+- **`copy` on every chart** — renders that chart to a 2× PNG (title, legend, opaque background)
+  and puts it on the clipboard. Browsers only allow clipboard images in a secure context, so
+  over plain http from another machine the button saves the PNG instead; on `localhost` it
+  copies. The image follows the page theme, so a dark-mode page exports a dark chart.
+- **Mixture sources** — the latest realized share per source against its configured target, with
+  drift in points, sequences, trained tokens, docs read (and held out), epoch and buffer size;
+  plus how the share and trained tokens evolved over the run.
+
+`plot_training.py` still exists for static PNGs from checkpoint metrics; the viewer is the live
+one and is the only thing that shows the mixture statistics over time.
 
 ## Baseline: real GPT-2
 

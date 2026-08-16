@@ -17,6 +17,7 @@ from lib import tokenizer
 from lib import model
 from lib import model_configs
 from lib import mask_utils
+from lib import stats_logger
 
 
 def load_data(config, gpt_tokenizer) -> tuple:
@@ -180,6 +181,20 @@ def create_apply_gradients_fn():
   return apply_gradients
 
 
+def stats_file_path(args):
+  """Resolve where the JSONL stats log should go, or None if disabled.
+
+  Defaults next to the TensorBoard logs so that `stats_viewer.py` and
+  `tensorboard` can be pointed at the same directory.
+  """
+  if args.no_stats_file:
+    return None
+  if args.stats_file is not None:
+    return args.stats_file
+  base = args.logdir if args.logdir is not None else args.checkpoint_dir
+  return str(Path(base) / stats_logger.STATS_FILENAME)
+
+
 def create_eval_step(gpt_model):
   """Create non-JIT evaluation step to handle variable batch sizes."""
   def eval_step(trainable_params, buffers, inputs, targets):
@@ -242,6 +257,11 @@ def main():
                       help='Number of steps to accumulate gradients before updating (default: 1, no accumulation)')
   parser.add_argument('--logdir', type=str, default=None,
                       help='TensorBoard log directory (default: None, no TensorBoard logging)')
+  parser.add_argument('--stats-file', type=str, default=None,
+                      help='JSONL file for the stats viewer (default: stats.jsonl inside --logdir, '
+                           'or inside --checkpoint-dir when no logdir is set)')
+  parser.add_argument('--no-stats-file', action='store_true',
+                      help='Disable JSONL stats logging entirely')
   args = parser.parse_args()
 
   # Check devices
@@ -278,6 +298,7 @@ def main():
     'stats_every': args.stats_every,
     'gradient_accumulation_steps': args.gradient_accumulation_steps,
     'logdir': args.logdir,
+    'stats_file': stats_file_path(args),
   }
 
   print("\nConfiguration:")
@@ -428,11 +449,20 @@ def main():
   # Initialize TensorBoard writer
   writer = None
   if config['logdir'] is not None:
-    from pathlib import Path
     logdir = Path(config['logdir'])
     logdir.mkdir(parents=True, exist_ok=True)
     writer = SummaryWriter(str(logdir))
     print(f"TensorBoard logging to: {logdir}")
+
+  # Initialize JSONL stats log (read by stats_viewer.py)
+  stats_log = None
+  if config['stats_file'] is not None:
+    stats_log = stats_logger.StatsLogger(
+      config['stats_file'],
+      total_steps=config['train_steps'],
+      start_step=start_step,
+      config={**config, 'num_params': int(num_params)})
+    print(f"Stats logging to: {stats_log.path}")
 
   # Create training and evaluation step functions.
   train_step = create_train_step(gpt_model)
@@ -466,6 +496,9 @@ def main():
 
   # Track actual training step (for logging/checkpoints)
   actual_step = start_step
+  # Last step whose mixture statistics were written, so the final flush below
+  # does not duplicate a record already logged on a --stats-every boundary.
+  last_sources_step = None
   for inputs, targets in train_iter:
     # Count tokens in this batch
     tokens_processed += inputs.size
@@ -526,16 +559,30 @@ def main():
         metrics['val_loss'].append(float(val_loss))
         metrics['learning_rate'].append(float(current_lr))
 
+        elapsed = time.time() - start_time
+
         # Log to TensorBoard
         if writer is not None:
           writer.add_scalar('loss/train', float(train_loss), actual_step)
           writer.add_scalar('loss/val', float(val_loss), actual_step)
           writer.add_scalar('loss/best', best_loss, actual_step)
           writer.add_scalar('learning_rate', float(current_lr), actual_step)
-          writer.add_scalar('throughput/tokens_per_sec', tokens_processed / (time.time() - start_time), actual_step)
+          writer.add_scalar('throughput/tokens_per_sec', tokens_processed / elapsed, actual_step)
           writer.add_scalar('throughput/tokens_total', tokens_processed, actual_step)
 
-        elapsed = time.time() - start_time
+        # Log to the JSONL stats file
+        if stats_log is not None:
+          stats_log.log_scalars(actual_step, {
+            'loss/train': float(train_loss),
+            'loss/val': float(val_loss),
+            'loss/best': float(best_loss),
+            'perplexity/train': float(jnp.exp(train_loss)),
+            'perplexity/val': float(jnp.exp(val_loss)),
+            'learning_rate': float(current_lr),
+            'throughput/tokens_per_sec': tokens_processed / elapsed,
+            'throughput/tokens_total': tokens_processed,
+          })
+
         effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
         samples_per_sec = (actual_step - start_step) * effective_batch_size / elapsed
         tokens_per_sec = tokens_processed / elapsed
@@ -566,6 +613,10 @@ def main():
       # Print mixture statistics periodically
       if config['mixture_config'] is not None and actual_step % config['stats_every'] == 0:
         train_iter.print_stats()
+        if stats_log is not None:
+          stats_log.log_sources(actual_step, train_iter.get_stats(),
+                                batches=train_iter.batches_generated)
+          last_sources_step = actual_step
 
   total_time = time.time() - start_time
 
@@ -588,6 +639,14 @@ def main():
   if writer is not None:
     writer.close()
     print("TensorBoard logs saved")
+
+  # Record the final mixture state, then close the stats log
+  if stats_log is not None:
+    if config['mixture_config'] is not None and last_sources_step != actual_step:
+      stats_log.log_sources(actual_step, train_iter.get_stats(),
+                            batches=train_iter.batches_generated)
+    stats_log.close()
+    print(f"Stats log saved to {stats_log.path}")
 
   print("\n" + "="*60)
   print("All done! ✓")
