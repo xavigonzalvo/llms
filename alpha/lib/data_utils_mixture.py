@@ -94,6 +94,62 @@ def _summarize(names: List[str], like: Optional[str] = None,
   return ", ".join(shown) + (f", ... (+{elided} more)" if elided else "")
 
 
+def check_config_name(source: Dict[str, Any]):
+  """Verify a source names a hub config whenever the dataset has several.
+
+  Runs before any data is streamed, so a missing or mistyped config fails in
+  the first second of a run rather than after the datasets are opened. The
+  hub is only consulted for the list of names; nothing is downloaded.
+
+  Shared with the instruction-tuning mixture in data_utils_sft, which has a
+  different notion of a source but the same hub-config ambiguity.
+
+  Args:
+    source: Source configuration dict, mutated to record the check outcome
+
+  Raises:
+    ValueError: If the dataset publishes several configs and the source
+      either names none or names one that does not exist
+  """
+  dataset, requested = source['dataset'], source['config_name']
+
+  if dataset == "local":
+    source['config_status'] = 'not applicable'
+    return
+
+  try:
+    available = get_dataset_config_names(dataset)
+  except Exception as e:
+    # No network, a private dataset, a hub outage. This is a check, not the
+    # load itself, so it must not be the thing that stops a run: an explicit
+    # config still reaches load_dataset, which reports its own errors.
+    source['config_status'] = f"unverified ({type(e).__name__})"
+    print(f"  WARNING: could not list configs for '{dataset}' "
+          f"({type(e).__name__}: {e}). Proceeding with "
+          f"config_name={requested!r} unverified.")
+    return
+
+  ambiguous = [c for c in available if c not in _UNNAMED_CONFIGS]
+
+  if requested is None:
+    if len(ambiguous) > 1:
+      raise ValueError(
+        f"Source '{source['name']}' must set 'config_name': dataset "
+        f"'{dataset}' publishes {len(available)} configs, so naming only "
+        f"the dataset does not say what would be trained on. Available: "
+        f"{_summarize(available)}")
+    source['config_status'] = 'single-config dataset'
+    return
+
+  if requested not in available:
+    raise ValueError(
+      f"Source '{source['name']}' sets config_name='{requested}', which "
+      f"'{dataset}' does not publish. Available: "
+      f"{_summarize(available, like=requested)}")
+
+  source['config_status'] = f"verified against {len(available)} on the hub"
+
+
 class MixtureDatasetConfig:
   """Configuration for a mixture of datasets."""
 
@@ -158,54 +214,13 @@ class MixtureDatasetConfig:
   def _check_config_name(self, source: Dict[str, Any]):
     """Verify a source names a hub config whenever the dataset has several.
 
-    Runs before any data is streamed, so a missing or mistyped config fails in
-    the first second of a run rather than after the datasets are opened. The
-    hub is only consulted for the list of names; nothing is downloaded.
+    Thin wrapper over the module-level check, kept as a method because that is
+    how this class has always exposed it.
 
     Args:
       source: Source configuration dict, mutated to record the check outcome
-
-    Raises:
-      ValueError: If the dataset publishes several configs and the source
-        either names none or names one that does not exist
     """
-    dataset, requested = source['dataset'], source['config_name']
-
-    if dataset == "local":
-      source['config_status'] = 'not applicable'
-      return
-
-    try:
-      available = get_dataset_config_names(dataset)
-    except Exception as e:
-      # No network, a private dataset, a hub outage. This is a check, not the
-      # load itself, so it must not be the thing that stops a run: an explicit
-      # config still reaches load_dataset, which reports its own errors.
-      source['config_status'] = f"unverified ({type(e).__name__})"
-      print(f"  WARNING: could not list configs for '{dataset}' "
-            f"({type(e).__name__}: {e}). Proceeding with "
-            f"config_name={requested!r} unverified.")
-      return
-
-    ambiguous = [c for c in available if c not in _UNNAMED_CONFIGS]
-
-    if requested is None:
-      if len(ambiguous) > 1:
-        raise ValueError(
-          f"Source '{source['name']}' must set 'config_name': dataset "
-          f"'{dataset}' publishes {len(available)} configs, so naming only "
-          f"the dataset does not say what would be trained on. Available: "
-          f"{_summarize(available)}")
-      source['config_status'] = 'single-config dataset'
-      return
-
-    if requested not in available:
-      raise ValueError(
-        f"Source '{source['name']}' sets config_name='{requested}', which "
-        f"'{dataset}' does not publish. Available: "
-        f"{_summarize(available, like=requested)}")
-
-    source['config_status'] = f"verified against {len(available)} on the hub"
+    check_config_name(source)
 
   def _print_config(self):
     """Print the mixture configuration."""

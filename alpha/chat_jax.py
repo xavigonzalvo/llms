@@ -11,9 +11,13 @@ import jax.numpy as jnp
 from lib import tokenizer
 from lib import model
 from lib import model_configs
+from lib.data_utils_sft import ASSISTANT_MARK, USER_MARK, render_chat
 
-# Special tokens for instruction fine-tuning
-SPECIAL_TOKENS = {"<|user|>", "<|assistant|>", "<|endoftext|>"}
+# Role markers are not tokenizer specials (the GPT-2 encoding only knows
+# '<|endoftext|>'), so allowing them here is a no-op kept for clarity: what
+# matters is that the prompt string matches training byte for byte, which is
+# why it is built by data_utils_sft.render_chat rather than formatted here.
+SPECIAL_TOKENS = {USER_MARK, ASSISTANT_MARK, "<|endoftext|>"}
 
 
 def load_checkpoint(checkpoint_path):
@@ -140,17 +144,11 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
         # Build prompt with conversation history
         conversation_history.append({"role": "user", "content": user_input})
 
-        # Format with instruction tokens
-        prompt_parts = []
-        for msg in conversation_history:
-          if msg["role"] == "user":
-            prompt_parts.append(f"<|user|>\n{msg['content']}")
-          else:
-            prompt_parts.append(f"<|assistant|>\n{msg['content']}")
-
-        # Add the assistant token to prompt the response
-        prompt_parts.append("<|assistant|>")
-        prompt_text = "\n".join(prompt_parts)
+        # Built by the same function the training data goes through, so the
+        # prompt ends in '<|assistant|>\n' exactly as it does during training.
+        # Joining the parts here used to leave off that final newline, which
+        # made every generation start one token out of distribution.
+        prompt_text = render_chat(conversation_history)
 
         # Encode with special tokens allowed
         ids = gpt_tokenizer.encode(prompt_text, allowed_special=SPECIAL_TOKENS)

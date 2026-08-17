@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "../checkpoints_large/checkpoint_101556.pkl",
+    "model_label": "trained",
+    "step": 101556,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2025-12-08T19:00:16.530113"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is no longer sufficient. The first couple of years have now been the subject of a big data project in a team of researchers. This has followed the creation of the company\u2019s next startup in 2017.\n\u201cThe AI-based process is"
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, they created a lovely garden.\u201d\nThe garden was built in the 17th century. It was used for the local schools. Today the garden was added to the National Register of Historic Places in 1993.\nThe garden was added to the"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the concentration of water in the atmosphere was associated with the formation of solar rays from the inner atmosphere. Whilst the exploration of solar rays and solar rays, they also included particles that formed the core of the atmosphere. In the region of the earth,"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will begin to be like the world.\u201d\n- Liz.\n- Jason.\n- Chris.\n\u201cBut what is the type of life that is relevant to the planet?\u201d\n- Chris.\n\u201cWe are determined"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is to find the right partner to create something which is what you want to build.\nYou\u2019re not just about the results. The only thing you want to bring to your life is to choose what you want to build.\nEach partner is"
+    }
+  ]
+}

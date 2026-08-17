@@ -4,6 +4,7 @@ Train LLM on small dataset using JAX.
 import time
 import pickle
 import argparse
+import functools
 from pathlib import Path
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,7 @@ from tensorboardX import SummaryWriter
 
 from lib import data_utils
 from lib import data_utils_mixture
+from lib import data_utils_sft
 from lib import tokenizer
 from lib import model
 from lib import model_configs
@@ -62,36 +64,53 @@ def load_data(config, gpt_tokenizer) -> tuple:
       train_ratio=config['train_ratio'], repeat=True)
     train_iter = data_utils.ds_as_jax(train_iter)
   elif task_name == 'instruction_tuning':
-    print("Loading instruction tuning data from local file...")
-    data = data_utils.get_data(source='instructions')
-    data['type'] = 'train_instructions'  # Use training split for val
-    train_iter = data_utils.get_dataset(
-      data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'],
-      train_ratio=config['train_ratio'], repeat=True)
-    train_iter = data_utils.ds_as_jax(train_iter)
-    # Validation data.
-    data['type'] = 'val_instructions'  # Use training split for val
-    val_iter = data_utils.get_dataset(
-      data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'],
-      train_ratio=config['train_ratio'], repeat=True)
-    val_iter = data_utils.ds_as_jax(val_iter)
+    # An SFT mixture config replaces the single local file: it mixes several
+    # instruction corpora by weight, masks prompt tokens out of the loss, and
+    # splits train from validation by hash rather than by index. The old file
+    # is still in the mixture, as one weighted source among several.
+    assert config['mixture_config'] is not None, (
+      "--task-name instruction_tuning needs --mixture-config "
+      "(e.g. mixture_config_instructions.json)")
+    print(f"Using SFT mixture config: {config['mixture_config']}")
+    train_iter = data_utils_sft.get_sft_dataset(
+      config_path=config['mixture_config'],
+      tokenizer=gpt_tokenizer,
+      max_length=config['max_length'],
+      batch_size=config['batch_size'],
+      seed=config['mixture_seed'],
+      holdout=data_utils_sft.HOLDOUT_EXCLUDE,
+      holdout_fraction=config['holdout_fraction'],
+      holdout_seed=config['holdout_seed']
+    )
+    print("Loading validation examples held out from the SFT mixture...")
+    val_batches = data_utils_sft.get_sft_holdout_batches(
+      config_path=config['mixture_config'],
+      tokenizer=gpt_tokenizer,
+      max_length=config['max_length'],
+      batch_size=config['batch_size'],
+      num_batches=config['val_batches'],
+      holdout_fraction=config['holdout_fraction'],
+      holdout_seed=config['holdout_seed'],
+      seed=config['mixture_seed']
+    )
+    return train_iter, val_batches
 
-  if task_name == 'train_test':
-    # The smoke-test task trains and validates on the same tiny local file.
-    print("Loading validation data from the-verdict.txt...")
-    val_data = data_utils.get_data(source='the-verdict')
-    val_iter = data_utils.get_dataset(
-      val_data, gpt_tokenizer, config['max_length'],
-      config['batch_size'], config['stride'], repeat=False)
-    return train_iter, data_utils.ds_as_jax(val_iter)
-  elif task_name == 'instruction_tuning':
-    return train_iter, val_iter
+  else:
+    raise ValueError(
+      f"Unknown --task-name {task_name!r}; expected one of "
+      f"'train', 'train_test', 'instruction_tuning'")
+
+  # The smoke-test task trains and validates on the same tiny local file.
+  print("Loading validation data from the-verdict.txt...")
+  val_data = data_utils.get_data(source='the-verdict')
+  val_iter = data_utils.get_dataset(
+    val_data, gpt_tokenizer, config['max_length'],
+    config['batch_size'], config['stride'], repeat=False)
+  return train_iter, data_utils.ds_as_jax(val_iter)
 
 
 def save_checkpoint(checkpoint_dir, step, state, metrics):
-  """Save training checkpoint"""
+  """Save training checkpoint, returning the file it was written to"""
   checkpoint_dir = Path(checkpoint_dir)
   checkpoint_dir.mkdir(exist_ok=True)
 
@@ -109,6 +128,21 @@ def save_checkpoint(checkpoint_dir, step, state, metrics):
     pickle.dump(checkpoint, f)
 
   print(f"  Saved checkpoint to {checkpoint_path}")
+  return checkpoint_path
+
+
+def next_checkpoint_step(step, config):
+  """Step the next checkpoint will be written at, or None if there is none left.
+
+  Checkpointing is independent of the evaluation schedule, so the period is just
+  `checkpoint_every`. Once no periodic step is left, the next checkpoint is the
+  final one written when training ends.
+  """
+  period = config['checkpoint_every']
+  upcoming = (step // period + 1) * period
+  if upcoming <= config['train_steps']:
+    return upcoming
+  return config['train_steps'] if step < config['train_steps'] else None
 
 
 def load_checkpoint(checkpoint_path):
@@ -146,39 +180,72 @@ def create_train_state(rng, gpt_model, model_config, optimizer):
   ), params['buffers']
 
 
-def create_train_step(gpt_model):
-  """Create JIT-compiled training step that computes loss and gradients."""
-  @jax.jit
+def micro_batch_groups(train_iter, num_accumulation_steps):
+  """Group micro-batches into stacked (accum, batch, seq_len) arrays.
+
+  lax.scan needs every micro-batch of an optimizer step in one stacked array,
+  which is what lets the whole accumulation loop live inside a single jitted
+  call. A trailing partial group is dropped: a step must average over exactly
+  num_accumulation_steps micro-batches.
+  """
+  group_inputs = []
+  group_targets = []
+  for inputs, targets in train_iter:
+    group_inputs.append(inputs)
+    group_targets.append(targets)
+    if len(group_inputs) == num_accumulation_steps:
+      yield jnp.stack(group_inputs), jnp.stack(group_targets)
+      group_inputs = []
+      group_targets = []
+
+
+def create_train_step(gpt_model, num_accumulation_steps):
+  """Create the JIT-compiled training step: accumulate gradients, then update.
+
+  The accumulation loop runs inside one jitted call via lax.scan, so the running
+  gradient sum stays on device and is updated in place. Accumulating in Python
+  instead costs a full read-modify-write over every parameter per micro-batch,
+  and keeps a second live copy of the gradient tree.
+
+  Args:
+    gpt_model: Model whose loss is differentiated.
+    num_accumulation_steps: Micro-batches per optimizer update. Static, because
+      lax.scan needs a fixed trip count and the loss is scaled by it.
+  """
+  # state is donated so the optimizer update reuses its buffers rather than
+  # copying params plus both Adam moments on every step.
+  @functools.partial(jax.jit, donate_argnums=(0,))
   def train_step(state, buffers, inputs, targets, rng):
-    def loss_fn(trainable_params):
+    """Run one optimizer step over stacked (accum, batch, seq_len) micro-batches."""
+    def loss_fn(trainable_params, micro_inputs, micro_targets, micro_rng):
       params_with_buffers = {'params': trainable_params, 'buffers': buffers}
-      return gpt_model.compute_loss(params_with_buffers, inputs, targets, rng, train=True)
+      return gpt_model.compute_loss(
+        params_with_buffers, micro_inputs, micro_targets, micro_rng, train=True)
 
-    loss, grads = jax.value_and_grad(loss_fn)(state.params)
-    return loss, grads
+    def micro_batch(carry, micro):
+      grad_sum, loss_sum = carry
+      micro_inputs, micro_targets, micro_rng = micro
+      loss, grads = jax.value_and_grad(loss_fn)(
+        state.params, micro_inputs, micro_targets, micro_rng)
+      grad_sum = jax.tree.map(lambda a, g: a + g, grad_sum, grads)
+      return (grad_sum, loss_sum + loss), None
+
+    # The loss accumulator has to be a typed scalar matching what the body
+    # returns: a Python 0.0 is weakly typed and lax.scan rejects the resulting
+    # carry mismatch. Take the dtype from the loss itself rather than assuming
+    # float32, so this still holds under x64 or a lower-precision param dtype.
+    loss_dtype = jax.eval_shape(
+      loss_fn, state.params, inputs[0], targets[0], rng).dtype
+    init_carry = (jax.tree.map(jnp.zeros_like, state.params),
+                  jnp.zeros((), dtype=loss_dtype))
+    # One dropout key per micro-batch, matching the old split-per-micro-batch.
+    micro_rngs = jax.random.split(rng, num_accumulation_steps)
+    (grad_sum, loss_sum), _ = jax.lax.scan(
+      micro_batch, init_carry, (inputs, targets, micro_rngs))
+
+    grads = jax.tree.map(lambda g: g / num_accumulation_steps, grad_sum)
+    return state.apply_gradients(grads=grads), loss_sum / num_accumulation_steps
   return train_step
-
-
-def create_accumulate_gradients_fn():
-  """Create function to accumulate gradients across multiple batches."""
-  @jax.jit
-  def accumulate_gradients(accumulated_grads, new_grads):
-    """Add new gradients to accumulated gradients."""
-    return jax.tree.map(lambda a, n: a + n, accumulated_grads, new_grads)
-  return accumulate_gradients
-
-
-def create_apply_gradients_fn():
-  """Create function to scale and apply accumulated gradients."""
-  @jax.jit
-  def apply_gradients(state, accumulated_grads, num_accumulation_steps):
-    """Scale accumulated gradients and update model parameters."""
-    # Average the accumulated gradients
-    scaled_grads = jax.tree.map(lambda g: g / num_accumulation_steps, accumulated_grads)
-    # Apply the averaged gradients
-    state = state.apply_gradients(grads=scaled_grads)
-    return state
-  return apply_gradients
 
 
 def stats_file_path(args):
@@ -240,7 +307,10 @@ def main():
   parser.add_argument('--load-from', type=str, default=None,
                       help='Path to checkpoint file to load model parameters from (does not resume training state) (default: None)')
   parser.add_argument('--mixture-config', type=str, default=None,
-                      help='Path to mixture config JSON file. If provided, trains on mixture of datasets (default: None)')
+                      help='Path to a mixture config JSON file; required by --task-name train '
+                           '(a pretraining mixture, e.g. mixture_config_large.json) and by '
+                           '--task-name instruction_tuning (an SFT mixture, e.g. '
+                           'mixture_config_instructions.json) (default: None)')
   parser.add_argument('--mixture-seed', type=int, default=42,
                       help='Random seed for mixture sampling (default: 42)')
   parser.add_argument('--val-batches', type=int, default=20,
@@ -345,6 +415,11 @@ def main():
     print(f"Loaded model parameters from checkpoint (training starts from step 0)")
 
   # Create learning rate schedule: warmup + cosine decay
+  if config['train_steps'] <= config['warmup_steps']:
+    raise ValueError(
+      f"--train-steps ({config['train_steps']}) must be greater than "
+      f"--warmup-steps ({config['warmup_steps']})")
+
   # Adjust schedule based on starting step
   if start_step < config['warmup_steps']:
     # Still in warmup phase
@@ -462,21 +537,14 @@ def main():
       total_steps=config['train_steps'],
       start_step=start_step,
       config={**config, 'num_params': int(num_params)})
+    # Announce the checkpoint schedule up front so the viewer can show when the
+    # first one is due instead of waiting for it to happen.
+    stats_log.log_checkpoint(next_step=next_checkpoint_step(start_step, config))
     print(f"Stats logging to: {stats_log.path}")
 
   # Create training and evaluation step functions.
-  train_step = create_train_step(gpt_model)
+  train_step = create_train_step(gpt_model, config['gradient_accumulation_steps'])
   eval_step = create_eval_step(gpt_model)
-  accumulate_grads_fn = create_accumulate_gradients_fn()
-  apply_grads_fn = create_apply_gradients_fn()
-
-  # Create JIT-compiled generator for text generation
-  generate_fn = tokenizer.build_generator(
-    gpt_model,
-    max_new_tokens=15,
-    context_length=model_config['context_length'],
-    temperature=1.0
-  )
 
   # Training loop
   print("\n" + "-"*60)
@@ -489,134 +557,108 @@ def main():
   # Track tokens processed
   tokens_processed = 0
 
-  # Initialize gradient accumulation
-  accumulated_grads = None
-  accumulated_loss = 0.0
-  micro_step = 0
-
   # Track actual training step (for logging/checkpoints)
   actual_step = start_step
   # Last step whose mixture statistics were written, so the final flush below
   # does not duplicate a record already logged on a --stats-every boundary.
   last_sources_step = None
-  for inputs, targets in train_iter:
-    # Count tokens in this batch
+  # Each group holds the gradient_accumulation_steps micro-batches of one
+  # optimizer step, stacked into (accum, batch, seq_len) for lax.scan.
+  train_groups = micro_batch_groups(train_iter, config['gradient_accumulation_steps'])
+  for inputs, targets in train_groups:
+    # Count tokens across every micro-batch in the group
     tokens_processed += inputs.size
 
-    # Generate dropout key
+    actual_step += 1
+    if actual_step > config['train_steps']:
+      break
+
+    # Generate dropout key; train_step splits it once per micro-batch
     rng, dropout_rng = jax.random.split(rng)
 
-    # Compute gradients for this micro-batch
-    loss, grads = train_step(state, buffers, inputs, targets, dropout_rng)
-    accumulated_loss += loss
+    # Accumulate gradients over the group and apply the averaged update
+    state, train_loss = train_step(state, buffers, inputs, targets, dropout_rng)
 
-    # Accumulate gradients
-    if accumulated_grads is None:
-      accumulated_grads = grads
-    else:
-      accumulated_grads = accumulate_grads_fn(accumulated_grads, grads)
+    # Evaluation
+    if actual_step % config['eval_every'] == 0 or actual_step == start_step + 1:
+      # Evaluate on full validation set (no dropout)
+      val_losses = []
+      for val_inputs, val_targets in val_batches:
+        val_loss = eval_step(state.params, buffers, val_inputs, val_targets)
+        val_losses.append(float(val_loss))
 
-    micro_step += 1
+      val_loss = jnp.mean(jnp.array(val_losses))
 
-    # Apply gradients after accumulating enough micro-batches
-    if micro_step >= config['gradient_accumulation_steps']:
-      actual_step += 1
-      if actual_step > config['train_steps']:
-        break
+      # Track best loss
+      if val_loss < best_loss:
+        best_loss = val_loss
 
-      # Apply accumulated gradients
-      state = apply_grads_fn(state, accumulated_grads, config['gradient_accumulation_steps'])
+      # Get current learning rate by passing steps since resume to adjusted schedule
+      schedule_step = actual_step - start_step
+      current_lr = lr_schedule(schedule_step)
 
-      # Average the loss over micro-batches
-      train_loss = accumulated_loss / config['gradient_accumulation_steps']
+      # Store metrics
+      metrics['steps'].append(actual_step)
+      metrics['train_loss'].append(float(train_loss))
+      metrics['val_loss'].append(float(val_loss))
+      metrics['learning_rate'].append(float(current_lr))
 
-      # Reset accumulation
-      accumulated_grads = None
-      accumulated_loss = 0.0
-      micro_step = 0
+      elapsed = time.time() - start_time
 
-      # Evaluation
-      if actual_step % config['eval_every'] == 0 or actual_step == start_step + 1:
-        # Evaluate on full validation set (no dropout)
-        val_losses = []
-        for val_inputs, val_targets in val_batches:
-          val_loss = eval_step(state.params, buffers, val_inputs, val_targets)
-          val_losses.append(float(val_loss))
+      # Log to TensorBoard
+      if writer is not None:
+        writer.add_scalar('loss/train', float(train_loss), actual_step)
+        writer.add_scalar('loss/val', float(val_loss), actual_step)
+        writer.add_scalar('loss/best', best_loss, actual_step)
+        writer.add_scalar('learning_rate', float(current_lr), actual_step)
+        writer.add_scalar('throughput/tokens_per_sec', tokens_processed / elapsed, actual_step)
+        writer.add_scalar('throughput/tokens_total', tokens_processed, actual_step)
 
-        val_loss = jnp.mean(jnp.array(val_losses))
+      # Log to the JSONL stats file
+      if stats_log is not None:
+        stats_log.log_scalars(actual_step, {
+          'loss/train': float(train_loss),
+          'loss/val': float(val_loss),
+          'loss/best': float(best_loss),
+          'perplexity/train': float(jnp.exp(train_loss)),
+          'perplexity/val': float(jnp.exp(val_loss)),
+          'learning_rate': float(current_lr),
+          'throughput/tokens_per_sec': tokens_processed / elapsed,
+          'throughput/tokens_total': tokens_processed,
+        })
 
-        # Track best loss
-        if val_loss < best_loss:
-          best_loss = val_loss
+      effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
+      samples_per_sec = (actual_step - start_step) * effective_batch_size / elapsed
+      tokens_per_sec = tokens_processed / elapsed
 
-        # Get current learning rate by passing steps since resume to adjusted schedule
-        schedule_step = actual_step - start_step
-        current_lr = lr_schedule(schedule_step)
+      print(f"Step {actual_step:5d} | "
+         f"Train Loss: {train_loss:.4f} | "
+         f"Val Loss: {val_loss:.4f} | "
+         f"Best Loss: {best_loss:.4f} | "
+         f"Tokens: {tokens_processed:,} | "
+         f"{tokens_per_sec:.0f} tok/s")
 
-        # Store metrics
-        metrics['steps'].append(actual_step)
-        metrics['train_loss'].append(float(train_loss))
-        metrics['val_loss'].append(float(val_loss))
-        metrics['learning_rate'].append(float(current_lr))
+    # Save checkpoint. This is deliberately a sibling of the evaluation block,
+    # not nested inside it: nesting meant a checkpoint only landed on steps
+    # divisible by BOTH periods, so a run with --eval-every 4882 and
+    # --checkpoint-every 97656 (gcd 2) never wrote a single one.
+    if actual_step % config['checkpoint_every'] == 0:
+      # Save checkpoint with actual_step for proper resuming
+      checkpoint_state = state.replace(step=actual_step)
+      checkpoint_path = save_checkpoint(
+        config['checkpoint_dir'], actual_step, checkpoint_state, metrics)
+      if stats_log is not None:
+        stats_log.log_checkpoint(
+          actual_step, path=checkpoint_path,
+          next_step=next_checkpoint_step(actual_step, config))
 
-        elapsed = time.time() - start_time
-
-        # Log to TensorBoard
-        if writer is not None:
-          writer.add_scalar('loss/train', float(train_loss), actual_step)
-          writer.add_scalar('loss/val', float(val_loss), actual_step)
-          writer.add_scalar('loss/best', best_loss, actual_step)
-          writer.add_scalar('learning_rate', float(current_lr), actual_step)
-          writer.add_scalar('throughput/tokens_per_sec', tokens_processed / elapsed, actual_step)
-          writer.add_scalar('throughput/tokens_total', tokens_processed, actual_step)
-
-        # Log to the JSONL stats file
-        if stats_log is not None:
-          stats_log.log_scalars(actual_step, {
-            'loss/train': float(train_loss),
-            'loss/val': float(val_loss),
-            'loss/best': float(best_loss),
-            'perplexity/train': float(jnp.exp(train_loss)),
-            'perplexity/val': float(jnp.exp(val_loss)),
-            'learning_rate': float(current_lr),
-            'throughput/tokens_per_sec': tokens_processed / elapsed,
-            'throughput/tokens_total': tokens_processed,
-          })
-
-        effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
-        samples_per_sec = (actual_step - start_step) * effective_batch_size / elapsed
-        tokens_per_sec = tokens_processed / elapsed
-
-        print(f"Step {actual_step:5d} | "
-           f"Train Loss: {train_loss:.4f} | "
-           f"Val Loss: {val_loss:.4f} | "
-           f"Best Loss: {best_loss:.4f} | "
-           f"Tokens: {tokens_processed:,} | "
-           f"{tokens_per_sec:.0f} tok/s")
-
-        # Save checkpoint
-        if actual_step % config['checkpoint_every'] == 0:
-          rng, gen_rng = jax.random.split(rng)
-          # Generate sample text
-          token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, "Every effort moves you")
-          predicted_token_ids = generate_fn(state.params, buffers, token_ids, gen_rng)
-          generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
-          print("\n--- Sample Generated Text ---")
-          print(generated_text)
-          print("-----------------------------\n")
-
-          print("Saving checkpoint...")
-          # Save checkpoint with actual_step for proper resuming
-          checkpoint_state = state.replace(step=actual_step)
-          save_checkpoint(config['checkpoint_dir'], actual_step, checkpoint_state, metrics)
-
-      # Print mixture statistics periodically
-      if config['mixture_config'] is not None and actual_step % config['stats_every'] == 0:
-        train_iter.print_stats()
-        if stats_log is not None:
-          stats_log.log_sources(actual_step, train_iter.get_stats(),
-                                batches=train_iter.batches_generated)
-          last_sources_step = actual_step
+    # Record mixture statistics periodically. These go to the stats file only:
+    # stdout stays one line per evaluation while training.
+    if config['mixture_config'] is not None and actual_step % config['stats_every'] == 0:
+      if stats_log is not None:
+        stats_log.log_sources(actual_step, train_iter.get_stats(),
+                              batches=train_iter.batches_generated)
+        last_sources_step = actual_step
 
   total_time = time.time() - start_time
 
@@ -633,7 +675,10 @@ def main():
   # Save final checkpoint
   print("\nSaving final checkpoint...")
   final_state = state.replace(step=actual_step)
-  save_checkpoint(config['checkpoint_dir'], 'final', final_state, metrics)
+  final_path = save_checkpoint(config['checkpoint_dir'], 'final', final_state, metrics)
+  if stats_log is not None:
+    # next_step stays None: nothing further is scheduled once the run is over.
+    stats_log.log_checkpoint(actual_step, path=final_path)
 
   # Close TensorBoard writer
   if writer is not None:

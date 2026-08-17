@@ -14,12 +14,20 @@ when the config loads, but 'wikimedia/wikipedia' with config '20231101.ab' is a
 perfectly valid name for the Abkhazian dump -- only reading the text catches
 that you meant '.en'.
 
+Handles both mixture kinds. A pretraining config is a token stream; an
+instruction-tuning config (sources carrying a 'template') mixes examples and
+masks prompts, so for those the sample shows which half of each example
+actually reaches the loss -- a wrong 'fields' map usually shows up there as a
+supervised span containing the question rather than the answer.
+
 Usage:
   python check_mixture.py mixture_config_large.json
   python check_mixture.py mixture_config_large.json --batches 20
   python check_mixture.py mixture_config_large.json --sample-chars 600
+  python check_mixture.py mixture_config_instructions.json
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -29,7 +37,30 @@ import numpy as np
 from lib.data_utils_mixture import (
   DEFAULT_HOLDOUT_FRACTION, DEFAULT_HOLDOUT_SEED, HOLDOUT_EXCLUDE,
   HOLDOUT_MODES, get_mixture_dataset)
+from lib.data_utils_sft import IGNORE_INDEX, get_sft_dataset
 from lib.tokenizer import get_tokenizer
+
+
+def is_sft_config(config_path: str) -> bool:
+  """Report whether a config file describes an instruction-tuning mixture.
+
+  Keyed on 'template', which every SFT source must carry and no pretraining
+  source has. Sniffing beats a --kind flag: the two configs are never
+  interchangeable, so asking the user to say which one they passed only
+  creates a way to get it wrong.
+
+  Args:
+    config_path: Path to a mixture config JSON
+
+  Returns:
+    True if the config is an SFT mixture
+
+  Raises:
+    OSError, ValueError: If the file cannot be read or parsed as JSON
+  """
+  with open(config_path, 'r') as f:
+    config = json.load(f)
+  return any('template' in s for s in config.get('sources', []))
 
 
 def preview(text: str, limit: int) -> str:
@@ -48,7 +79,8 @@ def preview(text: str, limit: int) -> str:
   return collapsed[:limit] + " ..."
 
 
-def check_each_source(dataset, tokenizer, sample_chars: int) -> list:
+def check_each_source(dataset, tokenizer, sample_chars: int,
+                      sft: bool = False) -> list:
   """Draw one sequence from every source and show what it decodes to.
 
   Every source is exercised regardless of its weight, which is what makes a
@@ -58,6 +90,8 @@ def check_each_source(dataset, tokenizer, sample_chars: int) -> list:
     dataset: MixtureDataset to draw from
     tokenizer: Tokenizer used to decode the drawn sequences
     sample_chars: Characters of decoded text to show per source
+    sft: True for an instruction mixture, which also reports the supervised
+      span of each sample
 
   Returns:
     List of source names that failed
@@ -71,21 +105,45 @@ def check_each_source(dataset, tokenizer, sample_chars: int) -> list:
     name = info['name']
     print(f"\n  {name}:")
     started = time.perf_counter()
+    targets = None
     try:
       # The library's own single-sequence path, so this exercises exactly what
       # training will run rather than a parallel reimplementation of it.
-      inputs, _ = dataset._get_sequence_from_source(i)
+      inputs, targets = dataset._get_sequence_from_source(i)
     except Exception as e:
       print(f"    FAILED: {type(e).__name__}: {e}")
       failed.append(name)
       continue
 
     elapsed = time.perf_counter() - started
-    print(f"    First sequence in {elapsed:.1f}s "
-          f"({info['docs_processed']:,} docs read)")
+    read = info.get('docs_processed', info.get('examples_used', 0))
+    unit = 'docs' if 'docs_processed' in info else 'examples'
+    print(f"    First sequence in {elapsed:.1f}s ({read:,} {unit} read)")
     print(f"    Text: {preview(tokenizer.decode(inputs.tolist()), sample_chars)}")
+    if sft:
+      show_supervision(targets, tokenizer, sample_chars)
 
   return failed
+
+
+def show_supervision(targets, tokenizer, sample_chars: int):
+  """Print the span of an SFT sequence that actually reaches the loss.
+
+  This is the check that catches a swapped 'fields' map: if the supervised
+  text is the question rather than the answer, the columns are the wrong way
+  round and no shape or dtype assertion would have noticed.
+
+  Args:
+    targets: Target ids for one sequence, IGNORE_INDEX where masked
+    tokenizer: Tokenizer used to decode
+    sample_chars: Characters of decoded text to show
+  """
+  targets = np.asarray(targets)
+  kept = targets[targets != IGNORE_INDEX]
+  share = 100 * len(kept) / max(len(targets), 1)
+  text = tokenizer.decode([int(t) for t in kept if t != tokenizer.eot_token])
+  print(f"    Supervised ({len(kept)} of {len(targets)} positions, "
+        f"{share:.0f}%): {preview(text, sample_chars)}")
 
 
 def check_batches(dataset, batches: int, batch_size: int,
@@ -189,25 +247,48 @@ def main():
 
   tokenizer = get_tokenizer()
   try:
+    sft = is_sft_config(args.config)
+  except Exception as e:
+    print(f"\nFAILED to read config: {type(e).__name__}: {e}")
+    return 1
+
+  print(f"Config kind: {'instruction tuning (SFT)' if sft else 'pretraining'}")
+  try:
     # Loading the config is itself a check: it validates every source's config
     # name against the hub before a byte of training data is streamed.
-    dataset = get_mixture_dataset(
-      config_path=args.config,
-      tokenizer=tokenizer,
-      max_length=args.max_length,
-      batch_size=args.batch_size,
-      stride=args.max_length,
-      seed=args.seed,
-      shuffle_buffer_size=args.shuffle_buffer_size,
-      holdout=args.holdout,
-      holdout_fraction=args.holdout_fraction,
-      holdout_seed=args.holdout_seed,
-    )
+    if sft:
+      dataset = get_sft_dataset(
+        config_path=args.config,
+        tokenizer=tokenizer,
+        max_length=args.max_length,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        shuffle_buffer_size=args.shuffle_buffer_size,
+        holdout=args.holdout,
+        holdout_fraction=args.holdout_fraction,
+        holdout_seed=args.holdout_seed,
+      )
+      # A config's own max_length wins over the flag, and the batch check
+      # asserts against whatever the dataset actually pads to.
+      args.max_length = dataset.max_length
+    else:
+      dataset = get_mixture_dataset(
+        config_path=args.config,
+        tokenizer=tokenizer,
+        max_length=args.max_length,
+        batch_size=args.batch_size,
+        stride=args.max_length,
+        seed=args.seed,
+        shuffle_buffer_size=args.shuffle_buffer_size,
+        holdout=args.holdout,
+        holdout_fraction=args.holdout_fraction,
+        holdout_seed=args.holdout_seed,
+      )
   except Exception as e:
     print(f"\nFAILED to load mixture: {type(e).__name__}: {e}")
     return 1
 
-  failed = check_each_source(dataset, tokenizer, args.sample_chars)
+  failed = check_each_source(dataset, tokenizer, args.sample_chars, sft=sft)
   problems = check_batches(dataset, args.batches, args.batch_size,
                            args.max_length)
   dataset.print_stats()

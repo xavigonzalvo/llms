@@ -371,6 +371,10 @@ class LineChart {
   constructor(container, opts = {}) {
     this.opts = opts;
     this.series = [];
+    // {x, color} vertical rules drawn behind the series (checkpoint steps).
+    // Assigned directly rather than through a setter: callers set it just
+    // before setSeries(), which is what redraws.
+    this.markers = [];
     this.canvas = document.createElement('canvas');
     this.tooltip = document.createElement('div');
     this.tooltip.className = 'tooltip';
@@ -510,6 +514,22 @@ class LineChart {
     ctx.beginPath();
     ctx.rect(pad.left, pad.top - 2, width, height + 4);
     ctx.clip();
+
+    // Checkpoint rules sit under the data: faint enough to read past, placed
+    // in step space so they line up with whatever the series show.
+    for (const marker of this.markers) {
+      if (marker.x < xMin || marker.x > xMax) continue;
+      ctx.globalAlpha = 0.35;
+      ctx.strokeStyle = marker.color || cssVar('--axis');
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 4]);
+      ctx.beginPath();
+      ctx.moveTo(Math.round(xScale(marker.x)) + 0.5, pad.top);
+      ctx.lineTo(Math.round(xScale(marker.x)) + 0.5, pad.top + height);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
 
     const path = (points, color, lineWidth, alpha, dash) => {
       if (points.length === 0) return;
@@ -750,6 +770,27 @@ function stepRate(run) {
   return (lastStep - firstStep) / elapsed;
 }
 
+/**
+ * The checkpoint the trainer says is coming, and how far off it is.
+ *
+ * The step comes from the run itself rather than being derived from
+ * `checkpoint_every`: only the trainer knows how its checkpoint and evaluation
+ * periods interact. Returns null once a run has no further checkpoint due.
+ */
+function nextCheckpoint(run, step) {
+  const target = run.next_checkpoint;
+  if (target === null || target === undefined) return null;
+  const rate = stepRate(run);
+  const remaining = step === null ? null : Math.max(0, target - step);
+  return { step: target, eta: rate && remaining !== null ? remaining / rate : null };
+}
+
+/** Most recent checkpoint written, or null if none has been yet. */
+function lastCheckpoint(run) {
+  const checkpoints = run.checkpoints || [];
+  return checkpoints.length ? checkpoints[checkpoints.length - 1] : null;
+}
+
 function runElapsed(run) {
   const times = Object.values(run.scalars).flat().map((p) => p[1]).filter(Boolean);
   if (times.length < 2) return null;
@@ -798,6 +839,8 @@ function renderSummary() {
     const rate = stepRate(run);
     const eta = rate && total && step !== null ? (total - step) / rate : null;
     const fraction = total && step !== null ? Math.min(1, step / total) : null;
+    const nextCkpt = nextCheckpoint(run, step);
+    const lastCkpt = lastCheckpoint(run);
 
     // Collapsed, a run is one row: where it is, how it is doing, when it lands.
     // Everything else waits behind the disclosure.
@@ -816,6 +859,9 @@ function renderSummary() {
         <span class="run-kv subtle">${fraction !== null ? (fraction * 100).toFixed(1) + '%' : ''}</span>
         <span class="run-kv"><span class="subtle">val</span>
           <b>${valLoss ? fmtNumber(valLoss[2], 4) : '—'}</b></span>
+        <span class="run-kv"><span class="subtle">ckpt</span>
+          <b>${nextCkpt ? (nextCkpt.eta !== null ? 'in ' + fmtDuration(nextCkpt.eta)
+                                                 : 'step ' + fmtInt(nextCkpt.step)) : '—'}</b></span>
         <span class="run-kv"><span class="subtle">eta</span>
           <b>${fmtDuration(eta)}</b></span>
       </summary>
@@ -829,6 +875,12 @@ function renderSummary() {
           <div><div class="stat-label">tok/s</div><div class="stat-value">${tokensPerSec ? fmtNumber(tokensPerSec[2], 0) : '—'}</div></div>
           <div><div class="stat-label">elapsed</div><div class="stat-value">${fmtDuration(runElapsed(run))}</div></div>
           <div><div class="stat-label">updated</div><div class="stat-value">${run.updated ? fmtAgo(run.updated) : '—'}</div></div>
+          <div><div class="stat-label">last ckpt</div><div class="stat-value">${lastCkpt ?
+            'step ' + fmtInt(lastCkpt.step) : '—'}</div>${lastCkpt ?
+            `<div class="subtle">${escapeHtml(fmtAgo(lastCkpt.wall_time))}</div>` : ''}</div>
+          <div><div class="stat-label">next ckpt</div><div class="stat-value">${nextCkpt ?
+            'step ' + fmtInt(nextCkpt.step) : '—'}</div>${nextCkpt && nextCkpt.eta !== null ?
+            `<div class="subtle">in ${fmtDuration(nextCkpt.eta)}</div>` : ''}</div>
         </div>
         ${run.start_step ? `<div class="subtle" style="margin-top:10px;">resumed from step ${fmtInt(run.start_step)}</div>` : ''}
         ${Object.keys(run.config || {}).length ? `<details class="config" ${state.openConfigs.has(run.name) ? 'open' : ''}>
@@ -957,6 +1009,8 @@ function renderCharts() {
         }));
       entry.chart.opts.smoothing = state.smoothing;
       entry.chart.opts.log = state.logScale.has(metric);
+      entry.chart.markers = runs.flatMap((run) => (run.checkpoints || [])
+        .map((ckpt) => ({ x: ckpt.step, color: runColor(run) })));
       entry.chart.setSeries(series);
       // One series is named by the card title; a legend box would just repeat it.
       entry.legend.innerHTML = series.length > 1 ? series.map((s) =>

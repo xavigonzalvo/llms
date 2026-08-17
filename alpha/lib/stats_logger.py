@@ -14,6 +14,13 @@ The format is JSON Lines. Every record has a "type" and a "wall_time":
   {"type": "scalars", "wall_time": t, "step": N, "values": {name: number}}
   {"type": "sources", "wall_time": t, "step": N, "batches": N,
    "sources": {name: {...}}}
+  {"type": "checkpoint", "wall_time": t, "step": N | null, "path": "...",
+   "next_step": N | null}
+
+The checkpoint record carries the step of a checkpoint that was just written
+(null when the record only announces the schedule at startup) and the step the
+next one is due at, which the trainer computes because only it knows how the
+checkpoint and evaluation periods interact.
 
 Appending rather than rewriting is what makes the file safe to tail: a reader
 can parse whatever complete lines exist and come back later for the rest. It
@@ -121,6 +128,23 @@ class StatsLogger:
       'sources': _jsonable(sources),
     })
 
+  def log_checkpoint(self, step=None, path=None, next_step=None):
+    """Record a checkpoint write and when the next one is due.
+
+    Args:
+      step: Step the checkpoint was written at, or None when the record only
+        announces the schedule (at startup, before anything is saved).
+      path: File the checkpoint was written to, if known.
+      next_step: Step the next checkpoint is expected at, or None when no
+        further checkpoint is scheduled.
+    """
+    self._write({
+      'type': 'checkpoint',
+      'step': None if step is None else int(step),
+      'path': None if path is None else str(path),
+      'next_step': None if next_step is None else int(next_step),
+    })
+
   def close(self):
     if self._file is not None:
       self._file.close()
@@ -145,8 +169,9 @@ def read_stats(path):
 
   Returns:
     Dict with 'total_steps', 'start_step', 'config', 'scalars' (mapping metric
-    name to a list of [step, wall_time, value]), and 'sources' (list of source
-    records in file order).
+    name to a list of [step, wall_time, value]), 'sources' (list of source
+    records in file order), 'checkpoints' (list of checkpoints written, in file
+    order) and 'next_checkpoint' (step the next one is due at, if any).
   """
   run = {
     'total_steps': None,
@@ -154,6 +179,8 @@ def read_stats(path):
     'config': {},
     'scalars': {},
     'sources': [],
+    'checkpoints': [],
+    'next_checkpoint': None,
   }
   with open(path, 'r', encoding='utf-8') as f:
     for line in f:
@@ -192,6 +219,17 @@ def merge_record(run, record):
     for name, value in (record.get('values') or {}).items():
       if isinstance(value, (int, float)) and not isinstance(value, bool):
         run['scalars'].setdefault(name, []).append([step, wall_time, value])
+  elif kind == 'checkpoint':
+    # The newest record wins: a schedule announced at startup is superseded by
+    # the one written alongside each save, and a null clears it once the run
+    # has no further checkpoint coming.
+    run['next_checkpoint'] = record.get('next_step')
+    if record.get('step') is not None:
+      run['checkpoints'].append({
+        'step': record['step'],
+        'wall_time': wall_time,
+        'path': record.get('path'),
+      })
   elif kind == 'sources':
     run['sources'].append({
       'step': record.get('step'),

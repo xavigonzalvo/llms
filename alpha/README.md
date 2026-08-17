@@ -28,6 +28,7 @@ alpha/
 ├── plot_training.py              # loss/perplexity curves from checkpoint metrics
 ├── stats_viewer.py               # local web viewer for stats.jsonl (live charts + mixture state)
 ├── mixture_config_large.json     # dataset mixture used for the 124M pretraining run
+├── mixture_config_instructions.json  # instruction mixture used for the fine-tuning stage
 ├── lib/
 │   ├── attention.py              # CasualAttention, MultiHeadAttention (causal, batched)
 │   ├── transformer.py            # pre-LN block + 4x GELU feed-forward
@@ -36,6 +37,7 @@ alpha/
 │   ├── tokenizer.py              # tiktoken gpt2 + JIT/scan-based generator
 │   ├── data_utils.py             # the-verdict, instruction data, HF streaming
 │   ├── data_utils_mixture.py     # weighted sampling + train/val document split across streams
+│   ├── data_utils_sft.py         # the same, over instruction *examples*, with prompt masking
 │   ├── mask_utils.py             # AdamW weight-decay mask (no decay on bias/LN/embeddings)
 │   ├── stats_logger.py           # append-only JSONL stats log written during training
 │   └── stats_viewer.html         # the viewer page stats_viewer.py serves
@@ -51,7 +53,7 @@ alpha/
 │   ├── model.ipynb               # attention / transformer / model walk-through
 │   └── tokenizer.ipynb           # hand-rolled tokenizer before switching to tiktoken
 ├── release_weights/README.md     # what each released checkpoint was trained with
-└── test_*.py                     # pytest suite (tokenizer, loss masking, instruction batching)
+└── test_*.py                     # pytest suite (tokenizer, loss masking, both mixtures)
 ```
 
 Checkpoint directories (`checkpoints_*/`) are gitignored; they hold `checkpoint_NNNN.pkl`,
@@ -114,7 +116,7 @@ both numerator and denominator, which is what makes instruction padding masking 
 |---|---|---|
 | `train` | weighted mixture of HF streaming datasets (`--mixture-config`, required) | held-out slice of the same mixture |
 | `train_test` | `data/the-verdict.txt` (first `--train-ratio`) | `data/the-verdict.txt` |
-| `instruction_tuning` | `data/instruction-data.json` (first `--train-ratio`) | slice of the same file |
+| `instruction_tuning` | weighted mixture of instruction corpora (`--mixture-config`, required) | held-out slice of the same mixture |
 
 **Mixture** ([lib/data_utils_mixture.py](lib/data_utils_mixture.py)): each source is a streaming HF
 dataset with a weight; per batch a source is drawn from the normalized weights, tokenized into a
@@ -136,7 +138,14 @@ real batch iterator and reports throughput and the realized mixture. Exits non-z
 ```bash
 python check_mixture.py mixture_config_large.json          # defaults to 5 batches
 python check_mixture.py mixture_config_large.json --batches 100
+python check_mixture.py mixture_config_instructions.json   # works on either kind
 ```
+
+It handles both mixture kinds, sniffing which one it was given from the presence of `template` in
+the sources. For an instruction mixture it also prints the *supervised* span of each sample — the
+part that reaches the loss. That is the check for a swapped `fields` map: if the supervised text is
+the question rather than the answer, the columns are the wrong way round, and no shape or dtype
+assertion would have caught it.
 
 **Mixture holdout.** `--task-name train` validates on a slice of the mixture it trains on. Each
 document is assigned to the training or the validation side by a hash of its *text*
@@ -161,7 +170,37 @@ snapshots, so the dataset id alone does not say what a run trained on. The name 
 the hub when the config file is read, so a missing or mistyped one fails in the first second rather
 than after the datasets are opened; if the hub is unreachable the check warns and the run proceeds.
 
-**Instruction format** ([lib/data_utils.py](lib/data_utils.py) → `_get_finetuning_dataset`):
+### Instruction mixture
+
+Fine-tuning has its own mixture module ([lib/data_utils_sft.py](lib/data_utils_sft.py)) and its own
+config, because the pretraining one mixes the wrong thing. There a corpus is one long token stream:
+documents are concatenated and sliced into fixed windows. An instruction example is an atom — it
+must not be split across sequences, it must not share a sequence with an unrelated example, and only
+the assistant's half of it should contribute loss. So this module mixes *examples*, and the config
+carries three things the pretraining schema has no slot for:
+
+- **a template and field map per source**, because SFT corpora disagree on both the shape and the
+  names. `alpaca` is a flat instruction/input/output triple; `messages` is a list of chat turns.
+  Dolly calls its columns `context` and `response`, which is why the mapping is explicit rather than
+  guessed;
+- **`mask_prompt`** (default true), which is what makes this instruction tuning rather than more
+  pretraining — see below;
+- **`max_length` and `on_overflow`** (`drop` or `truncate`), because an example that does not fit
+  the context window has to be rejected rather than windowed.
+
+Everything else is shared with the pretraining mixture: weighted sampling, the hash-based holdout,
+and exact apportionment of the validation set.
+
+[mixture_config_instructions.json](mixture_config_instructions.json) is Alpaca-cleaned (0.35) +
+Dolly-15k (0.25) + no_robots (0.15) + SmolTalk everyday-conversations (0.15) +
+`data/instruction-data.json` (0.10). The local file is kept at a small weight so losses stay roughly
+comparable to the pre-mixture runs without dominating them; Dolly is the one source that answers
+from a supplied passage, so it teaches grounding rather than recall; no_robots is entirely
+human-written, the quality anchor against Alpaca's synthetic uniformity; and everyday-conversations
+is the only multi-turn source, which matters because [chat_jax.py](chat_jax.py) keeps five exchanges
+of history at inference — without it the whole chat path is out of distribution.
+
+**Format.** Single-turn examples render as:
 
 ```
 <|user|>
@@ -170,9 +209,23 @@ than after the datasets are opened; if the hub is unreachable the check warns an
 {output}<|endoftext|>
 ```
 
-Sequences are padded within a batch to the longest example using `<|endoftext|>`, inputs/targets
-are the usual shift-by-one, and everything after the first EOT in the target is replaced with
-`-100` so padding contributes no loss.
+and a conversation repeats the two blocks. `<|user|>` and `<|assistant|>` are *not* tokenizer
+specials — the GPT-2 encoding only knows `<|endoftext|>`, so they encode as five ordinary tokens
+each. That is fine as long as training and inference use byte-identical strings, which is why both
+go through `data_utils_sft.render_prompt` / `render_chat` rather than formatting their own.
+
+**Prompt masking.** Targets are `-100` — dropped from both numerator and denominator by
+`model.compute_loss` — everywhere except the assistant's own tokens and the final `<|endoftext|>`.
+Without it, 67 % of the loss on `data/instruction-data.json` lands on prompt tokens, and the model
+mostly learns to write instructions. EOT is deliberately supervised: stopping is the behaviour
+instruction tuning most needs to teach. Every assistant turn in a multi-turn example is supervised,
+not just the last. Set `"mask_prompt": false` to get the pretraining objective back for comparison.
+
+**Fixed-length padding.** Every sequence is right-padded to `max_length`, so all batches share one
+shape and the jitted train step is traced once. Padding within each batch to its longest example
+instead produced 35 distinct shapes on the local file alone, i.e. 35 compilations. The cost is
+wasted compute on short examples; packing several examples per sequence would recover it and is not
+implemented.
 
 ## Training
 
@@ -204,8 +257,9 @@ What the loop does:
 - **Stats file** — `stats.jsonl` is written next to the TensorBoard logs (or in
   `--checkpoint-dir` when there is no `--logdir`; `--stats-file` overrides, `--no-stats-file`
   disables). One JSON object per line: a header with the total step count and the run config,
-  then losses/perplexity/LR/throughput at each eval, and the full mixture statistics every
-  `--stats-every` steps. This is what [stats_viewer.py](stats_viewer.py) reads — see
+  then losses/perplexity/LR/throughput at each eval, the full mixture statistics every
+  `--stats-every` steps, and a record per checkpoint written (with the step the next one is due
+  at, so a reader knows what is coming). This is what [stats_viewer.py](stats_viewer.py) reads — see
   [Watching a run](#watching-a-run).
 
 Resuming:
@@ -221,6 +275,7 @@ Instruction tuning on top of a pretrained run:
 ```bash
 python trainer.py \
   --task-name instruction_tuning \
+  --mixture-config mixture_config_instructions.json \
   --load-from checkpoints_large/checkpoint_final.pkl \
   --model-name gpt-124m-short-context \
   --train-steps 250 --batch-size 10 --max-length 512 \
@@ -232,13 +287,33 @@ python trainer.py \
 ```
 
 [generate_trainer_call.py](generate_trainer_call.py) writes these commands for you from a token
-budget, choosing `eval_every`/`checkpoint_every` so a run produces ~100 eval points and ~50
+budget, choosing `eval_every`/`checkpoint_every` so a run produces ~100 eval points and ~5
 checkpoints:
 
 ```bash
 python generate_trainer_call.py 2b --config-name large
-python generate_trainer_call.py 1m --config-name instructions   # steps pinned to 250
+python generate_trainer_call.py 5m --config-name instructions --load-from ./checkpoints_large
 ```
+
+The token budget drives both presets. Instruction runs used to be pinned to 250 steps regardless
+of what was asked for, which made sense when the only fine-tuning data was 1,100 examples; with a
+real mixture behind it the budget is the thing worth choosing.
+
+`--load-from` takes the *directory* of the run to start from and resolves it to a file —
+`checkpoint_final.pkl`, or the highest-numbered checkpoint if the run was interrupted. It is
+required for `--config-name instructions`: without it the generated command would pretrain a
+randomly initialized model on instruction data and produce nothing usable, which is not a mistake
+worth writing a command for. Passing a `checkpoint_*.pkl` path directly also works.
+
+Two things the summary now spells out, because the budget alone is misleading:
+
+- **Tokens actually streamed** is `gradient_accumulation_steps` times what you asked for. The
+  budget buys *optimizer* steps, and each one consumes that many micro-batches. It is reported
+  rather than corrected — changing the formula would silently redefine every budget already
+  recorded against a released checkpoint.
+- **Examples drawn**, for instruction runs. One example fills one whole sequence however short it
+  is, so the token figures count padded positions, not example content. Examples drawn against the
+  size of the mixture is what says how many times the corpus is passed over.
 
 (`--config-name` is required in practice — its default value `default` isn't one of the presets.)
 
@@ -250,7 +325,10 @@ python chat_jax.py checkpoints_large_instructions/checkpoint_final.pkl --instruc
 ```
 
 `--instruction-format` wraps the prompt in `<|user|>` / `<|assistant|>` and keeps the last 5
-exchanges as context. In-chat commands: `/temp`, `/tokens`, `/clear`, `/quit`.
+exchanges as context. The prompt is built by `data_utils_sft.render_chat`, the same function the
+training data goes through, so it ends in `<|assistant|>\n` exactly as training does — chat used to
+join its parts in a way that dropped that final newline, which started every generation one token
+out of distribution. In-chat commands: `/temp`, `/tokens`, `/clear`, `/quit`.
 
 Generation itself lives in [lib/tokenizer.py](lib/tokenizer.py) → `build_generator`: the sequence
 is padded to `context_length + max_new_tokens` once, and decoding runs as a single `jax.lax.scan`
@@ -266,20 +344,28 @@ that polls while training runs:
 ```bash
 python stats_viewer.py ./checkpoints_large        # http://127.0.0.1:6007/
 python stats_viewer.py . --port 8080 --open       # every run in the project, at once
+python stats_viewer.py . --host 0.0.0.0           # reachable from other machines
 ```
 
 It needs nothing outside the standard library — no TensorBoard, no matplotlib, and no unpickling
 of checkpoints, so it is safe to run against a directory that training is still writing to.
 
+It binds to `127.0.0.1` by default. `--host 0.0.0.0` serves it to the network instead, which is
+how you watch a run from a laptop while it trains on the box — but the server has no
+authentication, so anyone who can reach the port can read every run config and metric under the
+directory you pointed it at. It only ever serves GETs.
+
 The page shows:
 
 - **Progress** — one collapsed row per run: step against the run's total, a progress bar, current
-  val loss and ETA (extrapolated from recent step rate). Click it open for train/best loss, val
-  perplexity, tokens seen, tok/s, elapsed, and the run config as logged. What you leave open
-  stays open across refreshes.
+  val loss, how long until the next checkpoint, and ETA (both extrapolated from recent step rate).
+  Click it open for train/best loss, val perplexity, tokens seen, tok/s, elapsed, and the last and
+  next checkpoint steps, plus the run config as logged. What you leave open stays open across
+  refreshes.
 - **A chart per metric**, discovered from the file and grouped by name prefix (`loss/`,
-  `perplexity/`, `throughput/`, …), with EMA smoothing and a per-chart log-y toggle. Selecting
-  more than one run overlays them on the same charts.
+  `perplexity/`, `throughput/`, …), with EMA smoothing and a per-chart log-y toggle. Dashed
+  vertical rules mark the steps checkpoints were written at. Selecting more than one run overlays
+  them on the same charts.
 - **`copy` on every chart** — renders that chart to a 2× PNG (title, legend, opaque background)
   and puts it on the clipboard. Browsers only allow clipboard images in a secure context, so
   over plain http from another machine the button saves the PNG instead; on `localhost` it
@@ -339,7 +425,14 @@ folder — they resolve paths relative to the working directory, not the script.
 | run | data | steps | final train | final val | best val |
 |---|---|---|---|---|---|
 | `checkpoints_large` | Wikipedia + FineWeb mixture, 512 ctx | 390,626 | 3.566 | 4.192 | 4.167 |
-| `checkpoints_large_instructions` | instruction-data.json (from the above) | 251 | 0.211 | 0.198 | 0.198 |
+| `checkpoints_large_instructions` | instruction-data.json only, pre-mixture (from the above) | 251 | 0.211 | 0.198 | 0.198 |
+
+The instruction row predates the SFT mixture: it trained on the single local file with no prompt
+masking and with a "validation" set that was a subset of its own training data, so both of its
+losses are training-fit numbers over ~9 epochs of 1,100 examples. Nothing about them is comparable
+to a run on [mixture_config_instructions.json](mixture_config_instructions.json), which reports
+response-only loss on examples it has never seen — expect a much higher, and for the first time
+meaningful, number.
 
 Validation for `checkpoints_large` above was `the-verdict.txt` — a fixed, out-of-distribution
 literary text, so those numbers are a relative tracker, not a held-out loss, and are **not
@@ -352,10 +445,19 @@ released checkpoint.
 
 Things that are true of the code today, kept here so they aren't rediscovered later:
 
-- **Instruction validation overlaps training.** `data_utils.get_dataset` computes the val split
-  as `int(1.0 - train_ratio * len(data))`, which for 1100 examples at `train_ratio=0.9` is a
-  negative index — the "validation" set ends up being the *first* ~111 examples, which are also
-  in the training split. The 0.198 val loss above should be read as a training-fit number.
+- **The old instruction validation overlapped training.** `data_utils.get_dataset` computed the
+  val split as `int(1.0 - train_ratio * len(data))`, which for 1100 examples at `train_ratio=0.9`
+  is a negative index — the "validation" set was the *first* ~111 examples, all of which were also
+  in the training split. The 0.198 val loss in the table above should be read as a training-fit
+  number. Fixed by the SFT mixture's hash holdout; the `train_instructions` / `val_instructions`
+  branches of `data_utils.get_dataset` are now dead code that nothing calls.
+- **`instruction-data.json` alone is too small for the run it was given.** 1,100 examples /
+  44,323 tokens, against 250 steps × batch 10 × accumulation 4 = 10,000 examples drawn, i.e. about
+  nine epochs. That is what the 0.211 train loss is. It is now one weighted source of five.
+- **Fixed-length padding wastes compute on short examples.** Padding every sequence to 512 buys a
+  single jit trace, but the local file averages 40 tokens. Packing several examples per sequence
+  is the fix and is not implemented; the effect is smaller on the mixture, where Dolly and
+  no_robots examples are much longer.
 - **The mixture holdout splits documents, not content.** Two sources carrying the *same* text
   hash identically and land on the same side, which is what you want — but a near-duplicate
   (a mirrored Wikipedia article reworded in a web crawl) differs by one byte and can land on the
@@ -371,13 +473,8 @@ Things that are true of the code today, kept here so they aren't rediscovered la
   streams ~8B tokens.
 - **`--resume-from` resets optimizer moments.** Only params are checkpointed; Adam's `m`/`v`
   restart at zero. Fine for long runs, visible as a small loss bump.
-- **`test_tokenizer.py` is currently red** — all 15 tests call `get_tokenizer("gpt2")` but
-  `lib/tokenizer.py::get_tokenizer` takes no arguments. The other 15 tests pass.
 - **`count_trainable_parameters` docstring lies.** It says it excludes `token_embed` and
   `output_proj`; the code only excludes `output_proj`.
-- **`input_token_ids[:max_length]` in `_get_finetuning_dataset`** slices the *batch* list, not the
-  sequence — harmless only because `batch_size < max_length`; long instruction examples are never
-  truncated to the context window.
 - **`--max-length` and the model's `context_length` are independent.** `stride` is always taken
   from the model config, so if `max_length < context_length` the sliding windows skip tokens. The
   presets keep both at 512.

@@ -1,6 +1,6 @@
 ---
 name: add-mixture-source
-description: Add, remove or reweight a data source in an alpha pretraining mixture config (alpha/mixture_config_*.json), and verify it will actually work before a training run. Use when asked to add a dataset to the mixture, change mixture weights, swap a corpus (e.g. fineweb to fineweb-edu), or check that a mixture config is correct.
+description: Add, remove or reweight a data source in an alpha mixture config (alpha/mixture_config_*.json) — either the pretraining mixture or the instruction-tuning one — and verify it will actually work before a training run. Use when asked to add a dataset to the mixture, change mixture weights, swap a corpus (e.g. fineweb to fineweb-edu), add an instruction/SFT dataset, or check that a mixture config is correct.
 ---
 
 # Changing an alpha training mixture
@@ -11,6 +11,26 @@ checkpoint in `alpha/release_weights/README.md` is only reproducible if the
 config says exactly which corpus subset it read.
 
 Work in `alpha/`. Use `./venv/bin/python` — the venv has `datasets` and JAX.
+
+## First: which config?
+
+There are two, they are not interchangeable, and the same dataset almost never
+belongs in both.
+
+| | `mixture_config_large.json` | `mixture_config_instructions.json` |
+|---|---|---|
+| Stage | pretraining (`--task-name train`) | fine-tuning (`--task-name instruction_tuning`) |
+| Loader | `lib/data_utils_mixture.py` | `lib/data_utils_sft.py` |
+| Unit | token windows over a concatenated stream | one example per sequence |
+| Source needs | `text_field` | `template` + `fields` |
+| Loss | every token | assistant tokens only |
+
+Raw corpora (web text, Wikipedia, books) go in the first. Instruction, chat or
+demonstration corpora go in the second. If the request does not say, the
+give-away is the dataset's shape: a single `text` column means pretraining, an
+instruction/response pair or a `messages` list means SFT.
+
+Sections 1–5 below are the pretraining config. Section 6 is the SFT one.
 
 ## 1. Say what register is missing before picking a dataset
 
@@ -109,6 +129,75 @@ not an error. `--batches 100+` to watch it converge.
 - `alpha/release_weights/README.md` — if a released checkpoint was trained on
   the pre-edit config, that file's command no longer reproduces it. Record the
   old mixture inline there, with explicit config names.
+
+## 6. The instruction-tuning config
+
+`mixture_config_instructions.json` mixes examples, not tokens. Same weighted
+sampling, same hash holdout, same "weights must sum to 1.0" rule — but a source
+declares a **template** and a **field map** instead of a `text_field`, because
+SFT corpora disagree on both the shape of an example and the names of its
+columns.
+
+Two templates:
+
+- `alpaca` — a flat triple. Field map must name `instruction` and `output`;
+  `input` is optional. Dolly calls its columns `context` and `response`, which
+  is exactly what the map is for.
+- `messages` — a list of `{role, content}` turns. Field map names `messages`.
+  System turns are dropped; every assistant turn is supervised.
+
+```json
+{
+  "name": "short_id",
+  "dataset": "OWNER/DATASET",
+  "split": "train",
+  "template": "alpaca",
+  "fields": {"instruction": "instruction", "input": "input", "output": "output"},
+  "weight": 0.2,
+  "note": "what capability this buys"
+}
+```
+
+Probe the columns before writing the map — this is the step that fails most
+often, and it fails *silently* if you guess wrong, by training the model to
+produce the question:
+
+```bash
+./venv/bin/python -c "
+from datasets import load_dataset
+ex = next(iter(load_dataset('OWNER/DATASET', split='train', streaming=True)))
+print(sorted(ex.keys()))
+print({k: str(v)[:120] for k, v in ex.items()})
+"
+```
+
+Top-level keys: `max_length` (what every sequence is padded to), `mask_prompt`
+(leave true — false is the pretraining objective), `on_overflow` (`drop` or
+`truncate` for examples that exceed `max_length`).
+
+**Pick sources for capability, not register.** The existing five each buy
+something distinct: bulk short instructions (Alpaca-cleaned), grounded
+answering from a passage (Dolly), human-written quality (no_robots), multi-turn
+dialogue (SmolTalk everyday-conversations — the only source matching how
+`chat_jax.py` prompts), and continuity with the pre-mixture runs
+(`data/instruction-data.json`, capped at 0.10). Adding a source that duplicates
+one of those mostly just takes weight from the rest.
+
+**Watch response length against the model.** This is a 124M model at 512
+context. A source of long chain-of-thought answers spends most of its weight on
+sequences it cannot fit or learn, and `on_overflow: "drop"` will silently eat
+them — check the `Dropped:` line in the stats output after verifying.
+
+Verify the same way, with the same tool:
+
+```bash
+./venv/bin/python check_mixture.py mixture_config_instructions.json
+```
+
+It sniffs which config kind it was given. For the SFT one it additionally
+prints the **supervised span** of each sample. Read it: if the supervised text
+is the question rather than the answer, the `fields` map is the wrong way
+round, and nothing else in the pipeline would have caught it.
 
 ## Judging whether the change helped
 

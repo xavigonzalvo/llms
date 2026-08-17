@@ -85,6 +85,32 @@ def test_logs_sources(tmp_path):
   assert record['sources']['a']['target_weight'] == 0.7
 
 
+def test_logs_checkpoints_and_the_next_due_step(tmp_path):
+  path = tmp_path / 'stats.jsonl'
+  with StatsLogger(path, total_steps=100) as logger:
+    # Announced before anything is written, then updated by each save.
+    logger.log_checkpoint(next_step=20)
+    logger.log_checkpoint(20, path=tmp_path / 'checkpoint_0020.pkl', next_step=40)
+
+  run = read_stats(path)
+  assert run['next_checkpoint'] == 40
+  # The announcement carries no step, so only the actual save is listed.
+  assert [c['step'] for c in run['checkpoints']] == [20]
+  assert run['checkpoints'][0]['path'].endswith('checkpoint_0020.pkl')
+  assert run['checkpoints'][0]['wall_time'] > 0
+
+
+def test_final_checkpoint_clears_the_next_due_step(tmp_path):
+  path = tmp_path / 'stats.jsonl'
+  with StatsLogger(path, total_steps=100) as logger:
+    logger.log_checkpoint(50, next_step=100)
+    logger.log_checkpoint(100, path='checkpoint_final.pkl')
+
+  run = read_stats(path)
+  assert run['next_checkpoint'] is None
+  assert [c['step'] for c in run['checkpoints']] == [50, 100]
+
+
 def test_resuming_appends_and_keeps_history(tmp_path):
   path = tmp_path / 'stats.jsonl'
   with StatsLogger(path, total_steps=100) as logger:
@@ -197,6 +223,7 @@ def test_payload_contains_every_run(tmp_path):
     with StatsLogger(tmp_path / name, total_steps=10) as logger:
       logger.log_scalars(1, {'loss/train': 1.0})
       logger.log_sources(1, make_sources([('a', 1.0)]), batches=1)
+      logger.log_checkpoint(1, path='checkpoint_0001.pkl', next_step=5)
 
   payload = stats_viewer.StatsData(tmp_path).payload()
   assert sorted(run['name'] for run in payload['runs']) == ['run_a', 'run_b']
@@ -204,6 +231,8 @@ def test_payload_contains_every_run(tmp_path):
     assert run['total_steps'] == 10
     assert run['scalars']['loss/train'][0][2] == 1.0
     assert run['sources'][0]['sources']['a']['epoch'] == 0
+    assert run['checkpoints'][0]['step'] == 1
+    assert run['next_checkpoint'] == 5
     assert run['updated'] > 0
   # The payload is what gets served, so it has to survive JSON encoding.
   json.dumps(payload)

@@ -69,6 +69,8 @@ class RunReader:
       'config': {},
       'scalars': {},
       'sources': [],
+      'checkpoints': [],
+      'next_checkpoint': None,
     }
 
   def read(self):
@@ -142,6 +144,8 @@ class StatsData:
         'config': run['config'],
         'scalars': run['scalars'],
         'sources': run['sources'],
+        'checkpoints': run['checkpoints'],
+        'next_checkpoint': run['next_checkpoint'],
       })
     return {'root': str(self.root.resolve()), 'runs': runs}
 

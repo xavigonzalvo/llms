@@ -8,14 +8,17 @@ Usage:
   python generate_trainer_call.py 1b
   python generate_trainer_call.py 2.5b --config-name large
   python generate_trainer_call.py 100m
+  python generate_trainer_call.py 1m --config-name instructions \\
+      --load-from ./checkpoints_large
 """
 import argparse
+from pathlib import Path
 
 
 # Default training configuration
 # Modify these parameters as needed for your training runs
 # Number of checkpoints to create during training
-NUM_CHECKPOINTS = 5
+NUM_CHECKPOINTS = 20
 
 # Number of evaluation/stats points during training
 NUM_EVAL_STATS_POINTS = 100
@@ -43,9 +46,74 @@ TRAINING_CONFIGS = {
         'checkpoint_dir': './checkpoints_large_instructions',
         'model_name': 'gpt-124m-short-context',
         'task_name': 'instruction_tuning',
+        'mixture-config': 'mixture_config_instructions.json',
         'logdir': './checkpoints_large_instructions/',
     },
 }
+
+
+def checkpoint_step(path):
+    """Extract the step number from a checkpoint filename.
+
+    Args:
+        path: Path to a checkpoint file
+
+    Returns:
+        The step number, or -1 for 'checkpoint_final.pkl' and anything else
+        that does not end in digits
+    """
+    tail = path.stem.rsplit('_', 1)[-1]
+    return int(tail) if tail.isdigit() else -1
+
+
+def resolve_checkpoint(path):
+    """Resolve a checkpoint directory or file to the file trainer.py loads.
+
+    Accepts a directory because that is how a run is named everywhere else
+    here -- ./checkpoints_large is the run, checkpoint_final.pkl is an
+    implementation detail of it. Passing the file directly still works.
+
+    Args:
+        path: A checkpoint file, or a directory containing checkpoints
+
+    Returns:
+        Path to the checkpoint file to load
+
+    Raises:
+        SystemExit: If the path does not exist or holds no checkpoints. This
+            fails here rather than emitting a command that dies minutes into a
+            training run.
+    """
+    target = Path(path)
+
+    if target.is_file():
+        return target
+
+    if not target.is_dir():
+        raise SystemExit(
+            f"--load-from: '{target}' is neither a checkpoint file nor a "
+            f"directory containing one.")
+
+    final = target / 'checkpoint_final.pkl'
+    if final.is_file():
+        return final
+
+    # No final checkpoint means the run was interrupted; take the furthest it
+    # got. Sorting is numeric because the names are not zero-padded to a fixed
+    # width -- lexicographically 'checkpoint_100000' sorts before
+    # 'checkpoint_7812'.
+    numbered = sorted((p for p in target.glob('checkpoint_*.pkl')
+                       if checkpoint_step(p) >= 0), key=checkpoint_step)
+    if not numbered:
+        raise SystemExit(
+            f"--load-from: '{target}' contains no checkpoint_*.pkl files. "
+            f"Instruction tuning has to start from a pretrained checkpoint; "
+            f"point this at the directory of a finished pretraining run.")
+
+    latest = numbered[-1]
+    print(f"NOTE: no checkpoint_final.pkl in {target}, using the furthest "
+          f"checkpoint it reached: {latest.name}")
+    return latest
 
 
 def calculate_steps(total_tokens, batch_size, max_length):
@@ -158,21 +226,58 @@ Examples:
                         choices=list(TRAINING_CONFIGS.keys()),
                         help='Configuration preset to use (default: default)')
 
+    parser.add_argument('--load-from', type=str, default=None,
+                        help='Directory of the pretraining run to start from '
+                             '(or a checkpoint_*.pkl directly). Required for '
+                             '--config-name instructions: fine-tuning a '
+                             'randomly initialized model is not fine-tuning. '
+                             'Emitted as trainer.py --load-from, which takes '
+                             'the parameters only and leaves the step '
+                             'counter, optimizer and metrics fresh.')
+
     args = parser.parse_args()
 
     # Get the configuration
     config = TRAINING_CONFIGS[args.config_name].copy()
+
+    # A fine-tuning preset without a starting checkpoint would silently emit a
+    # command that pretrains for 250 steps on instruction data and produces
+    # nothing usable, so refuse to write it.
+    if config.get('task_name') == 'instruction_tuning' and not args.load_from:
+        raise SystemExit(
+            f"--config-name {args.config_name} fine-tunes an existing model, "
+            f"so it needs --load-from pointing at the pretraining run to "
+            f"start from, e.g. --load-from ./checkpoints_large")
+
+    if args.load_from:
+        config['load_from'] = str(resolve_checkpoint(args.load_from))
 
     # Calculate steps
     batch_size = config['batch_size']
     max_length = config['max_length']
     grad_accum = config.get('gradient_accumulation_steps', 1)
 
-    # For instructions config, fix steps to 250
-    if args.config_name == 'instructions':
-        steps = 250
-    else:
-        steps = calculate_steps(args.total_tokens, batch_size, max_length)
+    steps = calculate_steps(args.total_tokens, batch_size, max_length)
+    if steps < 1:
+        raise SystemExit(
+            f"{args.total_tokens:,} tokens is less than one step of "
+            f"{batch_size * max_length:,} "
+            f"(batch-size {batch_size} x max-length {max_length}).")
+
+    # A preset's warmup is sized for its usual run length, so a short budget
+    # can ask for more warmup than the run has steps -- which the trainer
+    # rejects, because the cosine decay would have nothing left to decay over.
+    # Capping at a quarter of the run leaves the documented budgets untouched
+    # (large: 4,000 of 390,625; instructions: 40 of 250) and only fires where
+    # the preset genuinely does not fit.
+    preset_warmup = config.get('warmup_steps')
+    if preset_warmup is not None:
+        warmup_steps = min(preset_warmup, max(1, steps // 4))
+        if warmup_steps != preset_warmup:
+            print(f"NOTE: {steps} steps is too short for the preset's "
+                  f"{preset_warmup} warmup steps; using {warmup_steps}.")
+        config['warmup_steps'] = warmup_steps
+
     tokens_per_step = batch_size * max_length
     effective_batch = batch_size * grad_accum
     effective_tokens_per_step = effective_batch * max_length
@@ -188,7 +293,7 @@ Examples:
     print("TRAINING CONFIGURATION")
     print("=" * 70)
     print(f"Config name:              {args.config_name}")
-    print(f"Total tokens:             {args.total_tokens:,}")
+    print(f"Requested tokens:         {args.total_tokens:,}")
     print(f"Batch size:               {batch_size}")
     print(f"Max length:               {max_length}")
     print(f"Gradient accumulation:    {grad_accum}")
@@ -199,6 +304,30 @@ Examples:
     print(f"Eval/stats every:         {eval_every:,} steps (~{NUM_EVAL_STATS_POINTS} total)")
     print(f"Checkpoint every:         {checkpoint_every:,} steps (~{NUM_CHECKPOINTS} total)")
     print(f"Model:                    {config['model_name']}")
+    if 'load_from' in config:
+        print(f"Starting from:            {config['load_from']}")
+    print(f"Writing to:               {config['checkpoint_dir']}")
+
+    # The budget buys optimizer steps, but each step consumes grad_accum
+    # micro-batches, so the run streams grad_accum times what was asked for.
+    # Reported rather than corrected: changing the formula would silently
+    # redefine every budget already recorded against a released checkpoint.
+    streamed = steps * effective_tokens_per_step
+    print("-" * 70)
+    print(f"Tokens actually streamed: {streamed:,}", end="")
+    if grad_accum > 1:
+        print(f"  ({grad_accum}x requested -- gradient accumulation)")
+    else:
+        print()
+
+    if config.get('task_name') == 'instruction_tuning':
+        # For SFT the token figure counts padded positions, and one example
+        # fills one whole sequence however short it is. Examples drawn is the
+        # number that says how many times the corpus is passed over, which is
+        # what over-fitting depends on.
+        print(f"Examples drawn:           {steps * effective_batch:,} "
+              f"(one per sequence; the token counts above are padded "
+              f"positions, not example content)")
     print("=" * 70)
     print("\nGENERATED COMMAND:")
     print("=" * 70)

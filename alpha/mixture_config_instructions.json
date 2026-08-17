@@ -1,0 +1,69 @@
+{
+  "max_length": 512,
+  "mask_prompt": true,
+  "on_overflow": "drop",
+  "sources": [
+    {
+      "name": "local_seed",
+      "dataset": "local",
+      "path": "data/instruction-data.json",
+      "template": "alpaca",
+      "fields": {
+        "instruction": "instruction",
+        "input": "input",
+        "output": "output"
+      },
+      "weight": 0.1,
+      "note": "The original 1,100-example file - kept at a small weight so losses stay roughly comparable to the pre-mixture runs without dominating them"
+    },
+    {
+      "name": "alpaca_cleaned",
+      "dataset": "yahma/alpaca-cleaned",
+      "split": "train",
+      "template": "alpaca",
+      "fields": {
+        "instruction": "instruction",
+        "input": "input",
+        "output": "output"
+      },
+      "weight": 0.35,
+      "note": "52K short single-turn instructions in exactly the local file's shape - the bulk source, and the register the model has the best chance of fitting at 124M"
+    },
+    {
+      "name": "dolly",
+      "dataset": "databricks/databricks-dolly-15k",
+      "split": "train",
+      "template": "alpaca",
+      "fields": {
+        "instruction": "instruction",
+        "input": "context",
+        "output": "response"
+      },
+      "weight": 0.25,
+      "note": "Human-written, and half its examples answer from a supplied passage - the one source that teaches grounding rather than recall. Names its columns 'context'/'response', which is why the field map exists"
+    },
+    {
+      "name": "no_robots",
+      "dataset": "HuggingFaceH4/no_robots",
+      "split": "train",
+      "template": "messages",
+      "fields": {
+        "messages": "messages"
+      },
+      "weight": 0.15,
+      "note": "10K entirely human-written demonstrations across open generation, rewriting and summarization - the quality anchor against Alpaca's synthetic uniformity"
+    },
+    {
+      "name": "everyday_chat",
+      "dataset": "HuggingFaceTB/smoltalk",
+      "config_name": "everyday-conversations",
+      "split": "train",
+      "template": "messages",
+      "fields": {
+        "messages": "messages"
+      },
+      "weight": 0.15,
+      "note": "Short multi-turn dialogue. chat_jax.py keeps five exchanges of history at inference, and nothing else here is multi-turn, so without this the chat path is entirely out of distribution"
+    }
+  ]
+}
