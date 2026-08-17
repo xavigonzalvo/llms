@@ -233,12 +233,17 @@ implemented.
 python trainer.py \
   --task-name train --mixture-config mixture_config_large.json \
   --model-name gpt-124m-short-context \
-  --train-steps 390625 --batch-size 10 --max-length 512 \
-  --gradient-accumulation-steps 4 \
-  --learning-rate 5e-4 --weight-decay 0.03 --warmup-steps 4000 \
-  --checkpoint-dir ./checkpoints_large --logdir ./checkpoints_large/ \
-  --eval-every 3906 --checkpoint-every 7812 --stats-every 3906
+  --train-steps 19073 --batch-size 16 --max-length 512 \
+  --gradient-accumulation-steps 64 --dtype bfloat16 \
+  --learning-rate 6e-4 --weight-decay 0.1 --warmup-steps 715 \
+  --checkpoint-dir ./checkpoints_large_bf16 --logdir ./checkpoints_large_bf16/ \
+  --eval-every 190 --checkpoint-every 953 --stats-every 190
 ```
+
+That is 10B tokens at 524,288 tokens per optimizer step — the batch GPT-3 125M and nanoGPT use —
+in roughly 28 hours on an RTX 4090. Runs before 2026-08-17 used `--batch-size 10
+--gradient-accumulation-steps 4` (20,480 tokens/step, 25x smaller) in float32; that recipe is
+still available as `--config-name large`.
 
 What the loop does:
 
@@ -249,8 +254,13 @@ What the loop does:
   embeddings.
 - **LR schedule** — linear warmup → cosine decay to 10 % of peak.
 - **Eval** — every `--eval-every` steps over the whole cached validation set (dropout off).
-- **Checkpoints** — every `--checkpoint-every` steps: pickle of `{step, params, metrics}` plus a
-  15-token text sample from the prompt "Every effort moves you"; `checkpoint_final.pkl` at the end.
+- **Precision** — `--dtype` (default `bfloat16`) sets the dtype of activations and matmuls.
+  Parameters, gradients and optimizer state stay float32 regardless, so checkpoints are
+  identical either way and can be resumed under either setting. The loss and the attention
+  softmax are also forced to float32, since both reduce over too many terms for an 8-bit
+  mantissa. Use `--dtype float32` to reproduce a pre-2026-08-17 run exactly.
+- **Checkpoints** — every `--checkpoint-every` steps: pickle of `{step, params, metrics}`;
+  `checkpoint_final.pkl` at the end.
   Note only *trainable params* are saved — buffers (the causal mask) are regenerated on load.
 - **TensorBoard** — with `--logdir`: train/val/best loss, LR, tokens/s, total tokens.
   `./make_tmux.sh` opens a tmux session with TensorBoard on port 6006 plus a work pane.
@@ -291,11 +301,18 @@ budget, choosing `eval_every`/`checkpoint_every` so a run produces ~100 eval poi
 checkpoints:
 
 ```bash
-python generate_trainer_call.py 2b --config-name large
+python generate_trainer_call.py 10b                                  # large_bf16, the default
+python generate_trainer_call.py 8b --config-name large               # the old float32 recipe
 python generate_trainer_call.py 5m --config-name instructions --load-from ./checkpoints_large
 ```
 
-The token budget drives both presets. Instruction runs used to be pinned to 250 steps regardless
+The budget counts tokens *streamed*, so gradient accumulation is already inside it. Before
+2026-08-17 it counted micro-batches and the summary reported the accumulation multiple afterwards
+as "4x requested"; budgets written down under the old meaning are `gradient_accumulation_steps`
+times smaller than the number that now reproduces them, which is why the documented
+390,625-step run above is `8b` rather than `2b`.
+
+The token budget drives all three presets. Instruction runs used to be pinned to 250 steps regardless
 of what was asked for, which made sense when the only fine-tuning data was 1,100 examples; with a
 real mixture behind it the budget is the thing worth choosing.
 
@@ -467,10 +484,10 @@ Things that are true of the code today, kept here so they aren't rediscovered la
   reproduces, which makes it a random-by-hash subset of the first few thousand documents of shard
   order rather than of the whole corpus. Fine where shards are homogeneous; it would skew on a
   dataset sorted by date or quality.
-- **Token budgets ignore gradient accumulation.** `generate_trainer_call.py` computes
-  `steps = total_tokens / (batch_size * max_length)`, but each step consumes
-  `gradient_accumulation_steps` micro-batches — so a "2B token" run with accumulation 4 actually
-  streams ~8B tokens.
+- ~~**Token budgets ignore gradient accumulation.**~~ Fixed 2026-08-17: `calculate_steps` now
+  divides by `batch_size * gradient_accumulation_steps * max_length`, so a budget means tokens
+  streamed. It had to be fixed before the accumulation-64 preset could exist — at 64 the old
+  formula would have turned a `10b` request into a 640B-token run.
 - **`--resume-from` resets optimizer moments.** Only params are checkpointed; Adam's `m`/`v`
   restart at zero. Fine for long runs, visible as a small loss bump.
 - **`count_trainable_parameters` docstring lies.** It says it excludes `token_embed` and

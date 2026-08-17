@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from . import model_configs
 from . import transformer
 
 
@@ -32,25 +33,28 @@ class GPTModel(nn.Module):
 
   def setup(self):
     super().setup()
+    dtype = model_configs.compute_dtype(self.config)
     # Use normal(stddev=1.0) to match PyTorch's nn.Embedding default initialization
     self.token_embed = nn.Embed(
       num_embeddings=self.config["vocab_size"],
       features=self.config["emb_dim"],
-      embedding_init=nn.initializers.normal(stddev=1.0))
+      embedding_init=nn.initializers.normal(stddev=1.0),
+      dtype=dtype)
     self.pos_embed = nn.Embed(
       num_embeddings=self.config["context_length"],
       features=self.config["emb_dim"],
-      embedding_init=nn.initializers.normal(stddev=1.0))
+      embedding_init=nn.initializers.normal(stddev=1.0),
+      dtype=dtype)
     self.transformers = [
       transformer.Transformer(self.config)
       for _ in range(self.config["num_layers"])]
     self.dropout = nn.Dropout(self.config["dropout_rate"])
-    self.layer_norm = nn.LayerNorm(epsilon=1e-5)
+    self.layer_norm = nn.LayerNorm(epsilon=1e-5, dtype=dtype)
     # Output projection with PyTorch-style initialization
     fan_in = self.config["emb_dim"]
     kernel_init, _ = pytorch_linear_init(fan_in)
     self.output_proj = nn.Dense(self.config["vocab_size"], use_bias=False,
-                  kernel_init=kernel_init)
+                  kernel_init=kernel_init, dtype=dtype)
 
   def __call__(self, x, train: bool):
     """Forward pass.
@@ -85,8 +89,12 @@ class GPTModel(nn.Module):
       logits = self.apply(params, inputs, train=True, rngs={'dropout': dropout_rng})
     else:
       logits = self.apply(params, inputs, train=False)
-    # Flatten batch and sequence dimensions
-    logits_flat = logits.reshape(-1, logits.shape[-1])
+    # Flatten batch and sequence dimensions. The loss runs in float32 even when
+    # the forward pass is bfloat16: the cross-entropy reduces over 50257 logits
+    # per token, which is far past what an 8-bit mantissa can sum accurately.
+    # This does not force the matmuls back to float32 -- the cotangent flowing
+    # back into output_proj is cast down again by the transpose of this cast.
+    logits_flat = logits.reshape(-1, logits.shape[-1]).astype(jnp.float32)
     targets_flat = targets.reshape(-1)
 
     # Create mask for valid targets (ignore ignore_index tokens)

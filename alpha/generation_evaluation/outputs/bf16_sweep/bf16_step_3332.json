@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_3332.pkl",
+    "model_label": "bf16_step_3332",
+    "step": 3332,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T16:41:22.423127"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is no exception.\nAI is as pervasive as the everyday world. Its impact on the world is far-reaching. It is also crucial to understand the potential impact of this technology on the world.\nAI is not just one aspect of human creativity."
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, they created something lovely called a \"toda.\" This special place was called a \"toda,\" where people could find their way back home. In this course unit, we will learn about a special place called a \"toda,\" which is"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the brain was alive.\nThis is the first time the brain was alive and replaced with the brain. It is not really alive and it is not just a possibility to be alive.\nWe have had a long history of being alive with a"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will begin to make a living and a better future for all.\nThe first sustainable fashion is made up of gorgeous, graceful, and beautiful pieces of fabric, which is harvested from the sun. The fabric is made by using recycled materials such as cotton,"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is that behind all the calamities, the luck of life is just a moment, nothing more than a dream.\nOne of the most heartbreaking things about being a good friend is that you need to be kind to yourself and you need to be healthy."
+    }
+  ]
+}

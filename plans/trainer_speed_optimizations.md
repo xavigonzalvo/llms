@@ -42,21 +42,80 @@ assumption, not a measurement.
 
 ---
 
-## 1. bf16 compute — ~1.9x — TODO
+## 1. bf16 compute — 1.75x measured — DONE 2026-08-17
 
-**Highest-value item.** Nothing in the trainer configures precision: no
-`jax_default_matmul_precision`, no bf16 params. The 650 MB checkpoints confirm
-fp32 (163M params × 4B).
+**Highest-value item.** It wins the ranking because it is the only change that
+hits **both** buckets: 2x on the matmuls, and it halves every byte of attention
+score traffic too.
 
-It wins the ranking because it is the only change that hits **both** buckets:
-2x on the matmuls, and it halves every byte of attention score traffic too.
+**What was done.** `--dtype` (default `bfloat16`, `float32` to opt out) selects
+the compute dtype. It is threaded through `model_configs.compute_dtype` into
+every `nn.Dense`, `nn.Embed` and `nn.LayerNorm` via flax's `dtype` argument.
+`param_dtype` is deliberately left at float32 everywhere, so the optimizer keeps
+float32 master weights and flax casts each parameter down on use — casting the
+parameters themselves would discard the small updates Adam accumulates between
+steps.
 
-Approach: keep fp32 master weights in the optimizer, cast to bf16 for the
-forward pass. A one-line `jax_default_matmul_precision='bfloat16'` captures most
-of the matmul win but none of the memory win.
+Two reductions are forced back to float32, because bfloat16's 8-bit mantissa
+cannot sum them accurately:
 
-Note: this changes numerics, so a resumed run will show a small discontinuity in
-the loss curve at the resume point.
+- **The cross-entropy** (`lib/model.py`), which reduces over 50257 logits per
+  token. This does *not* push the matmuls back to float32: the cotangent
+  arriving at `output_proj` is cast back down by the transpose of that cast.
+- **The attention softmax** (`lib/attention.py`), which sums 512 exponentials
+  per row. The two large tensors either side of it — scores and weights — stay
+  in the compute dtype, so this costs fused intermediates, not HBM traffic.
+
+**Verified (CPU; see the caveat below).**
+
+| Check | Result |
+| --- | --- |
+| Parameter/gradient/optimizer dtypes | float32, unchanged |
+| Parameter tree vs float32 run | identical names, shapes, dtypes, values |
+| Checkpoint interchange, both directions | resumes cleanly, losses agree to 4 dp |
+| Loss vs float32, 124M config | 9.4e-06 relative |
+| Gradient cosine vs float32, 124M config | 0.99994 |
+| Gradient norm ratio | 0.99999 |
+| 8-step training run vs float32 | matches to 4 decimal places |
+| Test suite | 196 passed (13 new in `test_mixed_precision.py`) |
+
+**Measured on the 4090** with `bench_dtype.py`, 124M short-context model,
+batch 10 × accum 4 (the shape the 2026-08-16 run used):
+
+| | float32 | bfloat16 |
+| --- | --- | --- |
+| Step time | 358 ms | **204 ms** |
+| Throughput | 57,170 tok/s | **100,270 tok/s** |
+| Effective | 55.8 TFLOPS | **97.8 TFLOPS** |
+| Peak memory | 11.28 GB | **8.16 GB** |
+| Loss | 8.9604 | 8.9607 |
+
+**1.75x, against a 1.9x estimate.** The gap is the fraction of the step that was
+never matmul-bound: the fp32 cross-entropy, the fp32 softmax, the parameter
+casts flax inserts on every use, and the optimizer update, which all still run
+at float32 speed.
+
+97.8 TFLOPS is 59% of the 4090's 165.2 bf16 peak, versus 68% of the 82.6 fp32
+peak before — so the *efficiency* dropped slightly while throughput rose, which
+is the expected shape once the non-matmul remainder stops shrinking. That
+remainder is what items 2 and 4 attack.
+
+Memory fell 28%, not 50%, because the float32 half is mostly fixed cost:
+parameters, gradients, the scan's gradient accumulator and both Adam moments are
+~3.3 GB of float32 that mixed precision deliberately does not touch.
+
+**Numerics caveat:** resuming an existing float32 run under bfloat16 will show a
+small discontinuity in the loss curve at the resume point.
+
+**Environment note.** An `unattended-upgrade` replaced the NVIDIA driver
+(580.95.05 → 580.173.02) at 07:51 on 2026-08-17 without reloading the kernel
+module. `cuInit` then fails with `CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE` and
+**JAX silently falls back to CPU rather than erroring** — worth recognising,
+since a training run would just get ~50x slower with no message. A reboot is the
+real fix; the numbers above were taken by pointing `LD_LIBRARY_PATH` at the
+matching 580.95.05 userspace libraries extracted from
+`/var/cuda-repo-ubuntu2404-13-0-local/libnvidia-compute-580_580.95.05-0ubuntu1_amd64.deb`.
+Consider holding the nvidia packages before starting a multi-day run.
 
 ## 2. Flash attention via cuDNN — ~1.35x — TODO
 
@@ -69,7 +128,7 @@ score traffic left after item 1.
 Two side effects, both fine:
 
 - cuDNN's fused kernel **requires bf16/fp16 inputs**, so this cannot land before
-  item 1.
+  item 1 (now unblocked).
 - It forces dropping attention dropout. That dropout is currently drawing
   **~1.6 billion threefry random numbers per step** (33M per layer per
   micro-batch), which is deliberately excluded from the 1.35x estimate and could
@@ -89,7 +148,8 @@ a second live copy of the gradient tree. Verified numerically identical to the
 old path (loss bit-for-bit; float64 cross-check at 1.45e-14).
 
 **Still TODO — needs a fresh run:** `--batch-size 10` is a poor tensor-core
-shape. Use powers of two. See "Fresh run configuration" below.
+shape. Use powers of two. See "Fresh run configuration" below — measurement
+says 16, which is smaller than this document originally guessed.
 
 ## 4. Fuse Q/K/V into one Dense — ~1.04x — TODO
 
@@ -132,12 +192,38 @@ Current effective batch is 40 sequences × 512 = **20,480 tokens/step**, roughly
 **25x below standard practice** for this model size. GPT-3 125M (paper Table
 2.1) and nanoGPT 124M both use **0.5M tokens/step at LR 6e-4**.
 
-Target 524,288 tokens/step (1024 sequences × 512):
+Target 524,288 tokens/step (1024 sequences × 512).
 
-- Before items 1-2: `--batch-size 8 --gradient-accumulation-steps 128`
-  (micro-batch ceiling today is ~12; measured ~1.6 GB/seq at batch 10)
-- After items 1-2: `--batch-size 32 --gradient-accumulation-steps 32`
-  (estimated ceiling 64-80 — measure, do not trust the estimate)
+**Measured micro-batch sweep** (bfloat16, accum 2, `bench_dtype.py`):
+
+| micro-batch | tok/s | peak |
+| --- | --- | --- |
+| 8 | 90,923 | 7.12 GB |
+| 12 | 96,003 | 9.21 GB |
+| **16** | **100,061** | **11.31 GB** |
+| 20 | 98,720 | 13.40 GB |
+| 24 | 99,379 | 15.50 GB |
+| 32 | 96,829 | 16.47 GB |
+| 40 | 87,144 | 17.90 GB |
+| 48 | OOM | — |
+
+So use **`--batch-size 16 --gradient-accumulation-steps 64`**, not the 32×32 this
+document originally guessed. Two corrections came out of measuring:
+
+- The ceiling is 40-47, not the estimated 64-80.
+- Throughput does not keep climbing with micro-batch. It plateaus at 16 and
+  *falls* past 24 — by batch 40 it is down 13%, presumably as XLA runs short of
+  scratch space. Bigger is not free, and the largest shape that fits is the
+  wrong choice.
+
+For reference, float32 peaks at the same micro-batch of 16 (57,117 tok/s,
+17.66 GB), so 1.75x holds when each dtype is given its own best shape rather
+than a shape chosen for the other.
+
+**Re-measure after item 2.** Flash attention removes the score tensor entirely,
+which is most of what sets this ceiling; the optimum will move.
+
+At 100,270 tok/s a 10.0B-token run is **~28 hours**, down from ~50.
 
 Coupled changes at a fixed 10B-token budget:
 

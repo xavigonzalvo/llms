@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_2380.pkl",
+    "model_label": "bf16_step_2380",
+    "step": 2380,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T14:32:18.464361"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is essential for ensuring everyone has the necessary skills and knowledge to succeed in this field.\n\nIn conclusion, AI has revolutionized the way we interact with information and decision-makers. From aiding in research to ensuring the safety of AI-driven decision-"
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, they created a lovely garden filled with vibrant flowers and sounds. It wasn't just about visiting some historic sites; it was also about growing homes, animals, and even nature.\n\nOne day, while exploring the lush greenery, they noticed"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the \u201cghosts\u201d \u2013 the \u201cbeat of poetry\u201d in the \u201crock of science\u201d \u2013 and it was also becoming more popular in the 1960s, as well as in other parts of the world with a"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will begin to be the most important place to live in.\nWe all know that it is a whole different time. It is a time and the past is about to change.\nWe all know that we are constantly changing and learning. It is a"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is that you are more likely to be happier and more resilient.\n2. Take a break from work and motivation.\nConsider your personal goals and objectives.\nRemember, it can make you more resilient.\n5. Break them down into smaller steps"
+    }
+  ]
+}

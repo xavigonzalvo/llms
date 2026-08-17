@@ -1,6 +1,22 @@
 """
 Generate text sequences from a checkpoint and save to JSON.
 This allows generation to be done separately from comparison.
+
+Takes a single checkpoint file, or a directory to sweep every checkpoint in it:
+
+  # one checkpoint -> one JSON file
+  python generate.py ../checkpoints_large_bf16/checkpoint_2380.pkl \\
+      --output outputs/step2380.json --model-label step2380
+
+  # every checkpoint in a run -> one JSON file each, in a directory
+  python generate.py ../checkpoints_large_bf16 --output outputs/sweep \\
+      --model-label bf16 --skip-existing
+
+A sweep loads the model, regenerates the mask buffers and compiles the
+generator once, then swaps only the parameters per checkpoint -- so it costs
+roughly one checkpoint's startup regardless of how many there are. Every
+checkpoint is generated from the same seed, so differences between them are
+the model changing rather than the sampling.
 """
 import pickle
 import argparse
@@ -43,38 +59,85 @@ def load_checkpoint(checkpoint_path):
     return checkpoint, full_params
 
 
-def generate_text(model_instance, params, gpt_tokenizer, config,
-                  prompt, temperature, max_tokens, rng):
-    """Generate text with specific parameters."""
-    context_length = config['context_length']
+def generate_text(generator, params, gpt_tokenizer, prompt, rng):
+    """Generate text from one prompt using an already-built generator.
 
-    # Create generator
-    generator = tokenizer.build_generator(
-        model_instance,
-        max_new_tokens=max_tokens,
-        context_length=context_length,
-        temperature=temperature
-    )
+    The generator is passed in rather than built here. build_generator wraps a
+    fresh jax.jit every time it is called, so building it per prompt made every
+    prompt pay a full compilation.
 
-    # Convert prompt to token IDs
+    Args:
+        generator: Callable from tokenizer.build_generator
+        params: {'params': ..., 'buffers': ...}
+        gpt_tokenizer: Tokenizer
+        prompt: Prompt string
+        rng: JAX PRNG key
+
+    Returns:
+        Tuple of (generated text, next rng)
+    """
     token_ids = tokenizer.text_to_token_ids(gpt_tokenizer, prompt)
 
-    # Generate
     rng, gen_rng = jax.random.split(rng)
     predicted_token_ids = generator(params['params'], params['buffers'], token_ids, gen_rng)
 
-    # Convert back to text
     generated_text = tokenizer.token_ids_to_text(gpt_tokenizer, predicted_token_ids)
 
     return generated_text, rng
 
 
+def checkpoint_sort_key(path):
+    """Sort key ordering checkpoints by step, with checkpoint_final.pkl last.
+
+    Sorting is numeric because the names are not zero-padded to a fixed width:
+    lexicographically 'checkpoint_1000' sorts before 'checkpoint_952'.
+
+    Args:
+        path: Path to a checkpoint file
+
+    Returns:
+        Tuple placing numbered checkpoints in step order ahead of the final one
+    """
+    tail = path.stem.rsplit('_', 1)[-1]
+    return (0, int(tail)) if tail.isdigit() else (1, 0)
+
+
+def find_checkpoints(directory, stride=1):
+    """List the checkpoints in a run directory, in step order.
+
+    Args:
+        directory: Directory holding checkpoint_*.pkl files
+        stride: Take every Nth checkpoint (the final one is always kept)
+
+    Returns:
+        List of checkpoint paths
+    """
+    found = sorted(directory.glob('checkpoint_*.pkl'), key=checkpoint_sort_key)
+    if stride > 1:
+        # Keep the last one whatever the stride lands on -- it is the most
+        # trained model in the directory and the point of the sweep.
+        kept = found[::stride]
+        if found and found[-1] not in kept:
+            kept.append(found[-1])
+        return kept
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description='Generate text from checkpoint and save to JSON')
     parser.add_argument('checkpoint_path', type=str,
-                       help='Path to checkpoint file or directory')
+                       help='A checkpoint_*.pkl file, or a run directory to '
+                            'sweep every checkpoint in it')
     parser.add_argument('--output', type=str, required=True,
-                       help='Output JSON file path')
+                       help='Output JSON file for a single checkpoint, or an '
+                            'output directory when sweeping a run directory')
+    parser.add_argument('--stride', type=int, default=1,
+                       help='Sweeps only: take every Nth checkpoint (default: '
+                            '1). The last checkpoint is always included.')
+    parser.add_argument('--skip-existing', action='store_true',
+                       help='Sweeps only: leave checkpoints whose output JSON '
+                            'already exists, so a sweep can be re-run as '
+                            'training produces more checkpoints')
     parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
                        help='Model configuration name (default: gpt-124m-short-context)')
     parser.add_argument('--prompts', type=str, nargs='+',
@@ -111,101 +174,133 @@ def main():
     else:
         prompts = args.prompts
 
-    # Handle checkpoint path - must be a specific file
+    # Resolve the checkpoint path to a list of checkpoints to generate from.
     checkpoint_path = Path(args.checkpoint_path)
+    output_target = Path(args.output)
 
     if not checkpoint_path.exists():
         print(f"Error: Checkpoint not found at {checkpoint_path}")
         return
 
-    if checkpoint_path.is_dir():
-        print(f"Error: Please provide a specific checkpoint file, not a directory")
-        print(f"Example: {checkpoint_path}/checkpoint_249984.pkl")
-        return
-
-    # Load checkpoint
-    print(f"\nLoading checkpoint from {checkpoint_path}...")
-    checkpoint, params = load_checkpoint(checkpoint_path)
-    step = checkpoint.get('step', 'unknown')
-    print(f"Checkpoint loaded (step: {step})")
-
-    # Determine model label
-    if args.model_label:
-        model_label = args.model_label
+    sweeping = checkpoint_path.is_dir()
+    if sweeping:
+        checkpoints = find_checkpoints(checkpoint_path, args.stride)
+        if not checkpoints:
+            print(f"Error: no checkpoint_*.pkl files in {checkpoint_path}")
+            return
+        print(f"\nSweeping {len(checkpoints)} checkpoints from {checkpoint_path}")
+        if args.stride > 1:
+            print(f"  (--stride {args.stride}; the final checkpoint is kept "
+                  f"whatever the stride lands on)")
+        output_target.mkdir(parents=True, exist_ok=True)
     else:
-        model_label = checkpoint_path.stem
+        checkpoints = [checkpoint_path]
+        output_target.parent.mkdir(parents=True, exist_ok=True)
 
-    # Get model config
+    # Everything below is checkpoint-independent, so it is built once and
+    # reused across the sweep: the model, the mask buffers and -- most
+    # importantly -- the compiled generator, which dominates the cost.
     model_config = model_configs.get_config(args.model_name)
-
-    # Initialize model
     print(f"Initializing {args.model_name}...")
     gpt_model = model.GPTModel(model_config)
 
-    # Regenerate buffers if needed
-    if params['buffers'] is None:
-        print("Regenerating attention mask buffers...")
-        rng = jax.random.PRNGKey(0)
-        full_params = model.create_model_params(rng, gpt_model, model_config)
-        params = {'params': params['params'], 'buffers': full_params['buffers']}
+    print("Regenerating attention mask buffers...")
+    buffers = model.create_model_params(
+        jax.random.PRNGKey(0), gpt_model, model_config)['buffers']
 
-    # Get tokenizer
     gpt_tokenizer = tokenizer.get_tokenizer()
 
-    # Count parameters
-    num_params, size_mb = gpt_model.count_trainable_parameters(params)
-    print(f"Model parameters: {num_params:,} ({size_mb:.2f} MB)")
-
-    # Check JAX devices
-    devices = jax.devices()
     print(f"JAX backend: {jax.default_backend()}")
-    print(f"Devices: {devices}")
+    print(f"Devices: {jax.devices()}")
 
-    # Initialize random key
-    rng = jax.random.PRNGKey(args.seed)
+    print("Compiling generator...")
+    generator = tokenizer.build_generator(
+        gpt_model,
+        max_new_tokens=args.max_tokens,
+        context_length=model_config['context_length'],
+        temperature=args.temperature
+    )
 
-    # Generate for each prompt
-    print(f"\nGenerating {len(prompts)} sequences...")
-    results = []
+    written = []
+    skipped = 0
+    for n, path in enumerate(checkpoints, 1):
+        checkpoint, params = load_checkpoint(path)
+        step = checkpoint.get('step', 'unknown')
 
-    for i, prompt in enumerate(prompts, 1):
-        print(f"  {i}/{len(prompts)}: {prompt[:50]}...")
+        # Label and output path. In a sweep the label has to carry the step,
+        # or every checkpoint's JSON would claim to be the same model in
+        # compare.py's output.
+        if sweeping:
+            prefix = args.model_label or 'checkpoint'
+            model_label = f"{prefix}_step_{step}"
+            output_path = output_target / f"{model_label}.json"
+        else:
+            model_label = args.model_label or path.stem
+            output_path = output_target
 
-        generated_text, rng = generate_text(
-            gpt_model, params, gpt_tokenizer, model_config,
-            prompt, args.temperature, args.max_tokens, rng
-        )
+        if sweeping and args.skip_existing and output_path.exists():
+            print(f"[{n}/{len(checkpoints)}] step {step}: exists, skipping")
+            skipped += 1
+            continue
 
-        results.append({
-            "prompt": prompt,
-            "generated_text": generated_text
-        })
+        # Buffers are the causal mask, identical for every checkpoint, and
+        # are not saved in the checkpoint anyway.
+        params = {'params': params['params'], 'buffers': buffers}
 
-    # Create output data
-    output_data = {
-        "metadata": {
-            "checkpoint_path": str(checkpoint_path),
-            "model_label": model_label,
-            "step": step,
-            "model_name": args.model_name,
-            "temperature": args.temperature,
-            "max_tokens": args.max_tokens,
-            "seed": args.seed,
-            "num_params": num_params,
-            "timestamp": datetime.now().isoformat()
-        },
-        "generations": results
-    }
+        num_params, size_mb = gpt_model.count_trainable_parameters(params)
+        if not written:
+            print(f"Model parameters: {num_params:,} ({size_mb:.2f} MB)")
 
-    # Save to JSON
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+        # Reset the key per checkpoint so every checkpoint answers the same
+        # prompts with the same sampling draws. Without this a sweep would
+        # confound model progress with a drifting random stream.
+        rng = jax.random.PRNGKey(args.seed)
 
-    with open(output_path, 'w') as f:
-        json.dump(output_data, f, indent=2)
+        print(f"[{n}/{len(checkpoints)}] step {step}: generating "
+              f"{len(prompts)} sequences...")
+        results = []
+        for prompt in prompts:
+            generated_text, rng = generate_text(
+                generator, params, gpt_tokenizer, prompt, rng)
+            results.append({
+                "prompt": prompt,
+                "generated_text": generated_text
+            })
 
-    print(f"\nResults saved to {output_path}")
-    print(f"Generated {len(results)} sequences")
+        output_data = {
+            "metadata": {
+                "checkpoint_path": str(path),
+                "model_label": model_label,
+                "step": step,
+                "model_name": args.model_name,
+                "temperature": args.temperature,
+                "max_tokens": args.max_tokens,
+                "seed": args.seed,
+                "num_params": num_params,
+                "timestamp": datetime.now().isoformat()
+            },
+            "generations": results
+        }
+
+        with open(output_path, 'w') as f:
+            json.dump(output_data, f, indent=2)
+        written.append(output_path)
+
+    print()
+    if sweeping:
+        print(f"Wrote {len(written)} files to {output_target}"
+              + (f", skipped {skipped} that already existed" if skipped else ""))
+        if written:
+            # Earliest by step, not written[0] -- --skip-existing may have
+            # skipped the early checkpoints on a re-run.
+            earliest = min(output_target.glob('*.json'), key=checkpoint_sort_key)
+            print("\nCompare the trajectory with:")
+            print(f"  python generation_evaluation/compare.py \\\n"
+                  f"    --reference {earliest} \\\n"
+                  f"    {output_target}/*.json --llm-eval --api anthropic")
+    elif written:
+        print(f"Results saved to {written[0]}")
+        print(f"Generated {len(prompts)} sequences")
 
 
 if __name__ == "__main__":

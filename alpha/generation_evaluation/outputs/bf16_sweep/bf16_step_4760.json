@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_4760.pkl",
+    "model_label": "bf16_step_4760",
+    "step": 4760,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T16:41:27.483583"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is no exception. With advancements in machine learning and artificial intelligence, the future of artificial intelligence is promising.\nArtificial intelligence is transforming the way we interact with technology and the way we interact with the world around us. With the AI-driven tools and"
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land called Aotearoa, there was a group of friends who loved to share stories and learn new things. They were called \"Special Kinds,\" and they asked their friend, Kuma, if they could help him understand more.\n\nK"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the \u201cghost of the witches\u201d was the existence of a giant monster in the sky.\n\u201cIf you have a monster, you have a monster that can\u2019t be easily seen,\u201d said W. Skinner,"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will begin to be the most powerful and powerful in the world.\nHumanism and social development are the two main topics which are increasing the environment and improving the lives of millions of people. The first is the development of a new social and economic system which"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is that you can improve your performance on the field. However, just as it can be challenging to get started, many people make mistakes and learn from them. So, even if you don\u2019t get the hang of a green light, you can"
+    }
+  ]
+}

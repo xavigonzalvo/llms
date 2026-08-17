@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_1428.pkl",
+    "model_label": "bf16_step_1428",
+    "step": 1428,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T14:32:14.992412"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is no exception.\nThe first step in artificial intelligence refers to the process of processing and processing all the different data. This is done by random samples as a single data points. This is a very important step in the development of AI-driven AI."
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, they created a lovely fish called the \"fish.\" They loved and wanted to visit their life.\n\nCurious, Sammy asked, \"What about this thing would happen to a fish?\"\n\nNext, Benny explained, \"Well, when"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the \u201cghost competition\u201d was the \u201cdense,\u201d in which humans were living with a human condition.\nThe study of the human body was originally published in the Journal of Mental Health. The study was based on a"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will continue to be a living testament to humanity\u2019s legacy.\nWhat does it mean to be a living life like a living in a world? It\u2019s a journey that can be seen as a historical moment and a moment at different times"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is that you are more likely to create something which is what you will want to be healthier. As you go to bed, there are many ways you can take for you when it comes to healthy habits. By understanding the different kinds of lifestyle, you can"
+    }
+  ]
+}

@@ -73,6 +73,9 @@ class MultiHeadAttention(nn.Module):
   use_bias: bool = False
   dropout_rate: float = 0.0
   output_project: bool = True
+  # Compute dtype. Parameters stay float32 (param_dtype is left at its default)
+  # so only the activations and matmuls drop to this precision.
+  dtype: jnp.dtype = jnp.float32
 
   @nn.compact
   def __call__(self, q, k, v, train: bool):
@@ -86,11 +89,11 @@ class MultiHeadAttention(nn.Module):
     kernel_init, bias_init = pytorch_linear_init(fan_in)
 
     q_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias,
-            kernel_init=kernel_init, bias_init=bias_init)(q)
+            kernel_init=kernel_init, bias_init=bias_init, dtype=self.dtype)(q)
     k_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias,
-            kernel_init=kernel_init, bias_init=bias_init)(k)
+            kernel_init=kernel_init, bias_init=bias_init, dtype=self.dtype)(k)
     v_proj = nn.Dense(self.hidden * self.num_heads, use_bias=self.use_bias,
-            kernel_init=kernel_init, bias_init=bias_init)(v)
+            kernel_init=kernel_init, bias_init=bias_init, dtype=self.dtype)(v)
 
     # projection dimensions: batch_size x seq_len x num_heads x hidden
     q_proj = jnp.reshape(q_proj, (batch_size, seq_len, self.num_heads, self.hidden))
@@ -106,8 +109,15 @@ class MultiHeadAttention(nn.Module):
     attention_scores = q_proj @ jnp.transpose(k_proj, axes=(0, 1, 3, 2))
 
     d_k = k_proj.shape[-1]
-    masked_attention_scores = jnp.where(mask.value[:seq_len, :seq_len], attention_scores, -jnp.inf)
+    # Mask, scale and normalize in float32 even under a half-precision dtype.
+    # The softmax sums 512 exponentials per row, which bfloat16's 8-bit mantissa
+    # cannot hold accurately; the two big tensors either side of it (the scores
+    # and the weights) still live in the compute dtype, so this costs fused
+    # intermediates rather than extra HBM traffic.
+    masked_attention_scores = jnp.where(
+      mask.value[:seq_len, :seq_len], attention_scores.astype(jnp.float32), -jnp.inf)
     attention_weights = nn.softmax(masked_attention_scores / d_k ** 0.5, axis=-1)
+    attention_weights = attention_weights.astype(attention_scores.dtype)
     attention_weights = nn.Dropout(self.dropout_rate)(attention_weights, deterministic=not train)
     # batch_size x num_heads x seq_len x hidden -> batch_size x seq_len x num_heads x hidden
     context_weights = jnp.transpose(attention_weights @ v_proj, axes=(0, 2, 1, 3)).reshape(
@@ -117,7 +127,7 @@ class MultiHeadAttention(nn.Module):
       # Output projection uses same fan_in as context_weights
       out_fan_in = self.num_heads * self.hidden
       out_kernel_init, out_bias_init = pytorch_linear_init(out_fan_in)
-      return nn.Dense(self.hidden * self.num_heads,
+      return nn.Dense(self.hidden * self.num_heads, dtype=self.dtype,
              kernel_init=out_kernel_init, bias_init=out_bias_init)(context_weights)
     else:
       return context_weights

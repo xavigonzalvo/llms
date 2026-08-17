@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_0952.pkl",
+    "model_label": "bf16_step_952",
+    "step": 952,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T14:32:13.314873"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is essential for data creation. With machine learning algorithms, machine learning algorithms, and machine learning algorithms, AI algorithms and machine learning algorithms are crucial for complex computing.\nWith this cutting-edge innovation and data analysts, the AI- AI-driven AI-"
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land near the same time.\n\nThe next day, when the storm hit the night, the sea breeze would be more likely to dredging homes. In March, the storm was a cold-skinned storm, whereby the storm had a smaller end and"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the brain can produce a new brain. We don\u2019t have to do this with humans and that it is theirs.\nThis discovery will promote brain development. It will allow you to have the necessary skills and skills in the brain with a"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will continue to be investigated in the importance of the global social and social justice. The social and social status of education is the main concern for the Indian community in the world.\nIn addition to education, education is needed to provide education and education. This"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is a good thing for the people who have been happy and what we want to be doing with them.\nYou can see the best way to make a great difference in the way. Not only are the negative effects of that you can accomplish when you are"
+    }
+  ]
+}

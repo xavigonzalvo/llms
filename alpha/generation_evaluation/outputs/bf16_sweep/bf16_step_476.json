@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_0476.pkl",
+    "model_label": "bf16_step_476",
+    "step": 476,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T14:32:11.585709"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is essential to foster a balanced diet as a well-being for the increasing energy.\nThe health benefits defines the key to target of the risk of the risk of energy energy and the key to reduce energy consumption, and reducing their energy-of-long"
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land, pushing that combines a cherished food and hopeful friends. They can be able to show their life and if they are more opportunities for their food homes. In this course, we hope to evolve, like the team that the best food rights can be a"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was developed by the two stages of the North Africa and the United States, was the first in the US and the early Canada.\n\nHistory\n\nReferences \n\nExternal links\n\n\n\nVillages in the United States\n1905 establishments"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will define a multi-level state of the first-old state.\n\nIn the end of the early 20th century, the Japanese and the past in the village of the Congo. The first time, the historical folic reports on the park in"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is a role in the M. The most common way to make a variety of people with self-esteem and motivation.\nTo get a few people of being able to think it can make a different way for people with friends and they are more to learn"
+    }
+  ]
+}

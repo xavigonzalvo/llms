@@ -296,6 +296,14 @@ def main():
                       help='Maximum sequence length (default: 32)')
   parser.add_argument('--model-name', type=str, default='gpt-124m-short-context',
                       help='Model name/config to use (default: gpt-124m-short-context)')
+  parser.add_argument('--dtype', type=str, default='bfloat16',
+                      choices=sorted(model_configs.COMPUTE_DTYPES),
+                      help='Dtype for activations and matmuls (default: bfloat16). '
+                           'Parameters, gradients and optimizer state stay float32, so '
+                           'checkpoints are unaffected and remain interchangeable across '
+                           'this setting. bfloat16 roughly doubles matmul throughput on '
+                           'the RTX 4090 and halves activation memory; use float32 to '
+                           'reproduce older runs exactly.')
   parser.add_argument('--task-name', type=str, default='train',
                       help='Task name (train, instruction_tuning) for data loading (default: train)')
   parser.add_argument('--train-split', type=str, default='train',
@@ -339,7 +347,7 @@ def main():
   print(f"\nDevices: {devices}")
   print(f"Backend: {jax.default_backend()}")
 
-  model_config = model_configs.get_config(args.model_name)
+  model_config = model_configs.get_config(args.model_name, dtype=args.dtype)
 
   # Training configuration
   config = {
@@ -353,6 +361,7 @@ def main():
     'train_ratio': args.train_ratio,
     'max_length': args.max_length,
     'model_name': args.model_name,
+    'dtype': args.dtype,
     'checkpoint_dir': args.checkpoint_dir,
     'stride': model_config['context_length'],
     'task_name': args.task_name,

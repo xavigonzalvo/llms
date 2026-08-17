@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "checkpoint_path": "checkpoints_large_bf16/checkpoint_2856.pkl",
+    "model_label": "bf16_step_2856",
+    "step": 2856,
+    "model_name": "gpt-124m-short-context",
+    "temperature": 0.7,
+    "max_tokens": 50,
+    "seed": 42,
+    "num_params": 124018944,
+    "timestamp": "2026-08-17T14:32:20.086840"
+  },
+  "generations": [
+    {
+      "prompt": "The future of artificial intelligence is",
+      "generated_text": "The future of artificial intelligence is no exception.\nAI is transforming the way we learn and use technology. It helps us make decisions and make decisions. When we talk about AI, we need to learn and make decisions. Students and teachers are not able to understand the world better."
+    },
+    {
+      "prompt": "Once upon a time in a distant land",
+      "generated_text": "Once upon a time in a distant land called Aotearoa, there was a magical treehouse where humans could share a way of life. The treehouse was built over two floors, just like how you can climb a treehouse! But here's a fun fact: Did you know"
+    },
+    {
+      "prompt": "The most important discovery in science was",
+      "generated_text": "The most important discovery in science was that the brain was alive.\nThis is the first step in understanding the brain and how it works. This is a very important part of our brain to make connections between things. This is important because we are able to connect with the brain with the"
+    },
+    {
+      "prompt": "In the year 2050, humanity will",
+      "generated_text": "In the year 2050, humanity will begin to make the most of this kind of work.\nWe believe that humans will continue to make the world a better place.\nThe Chinese people in China are more likely to be able to live in the same way and work at the same time"
+    },
+    {
+      "prompt": "The secret to happiness is",
+      "generated_text": "The secret to happiness is that you are more likely to create something which is what you will never have before.\nIf you are not a person, you are probably not as likely to have a desire for happiness. So, you are more likely to have a feeling of happiness"
+    }
+  ]
+}
