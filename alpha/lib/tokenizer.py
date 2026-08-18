@@ -3,6 +3,7 @@
 import jax
 import tiktoken
 import jax.numpy as jnp
+from typing import Optional
 from flax import linen as nn
 
 
@@ -41,7 +42,9 @@ def generate_text_simple(model, params, token_ids: jnp.ndarray,
   return predicted_token_ids
 
 
-def build_generator(model, max_new_tokens: int, context_length: int, temperature: float = 1.0):
+def build_generator(model, max_new_tokens: int, context_length: int,
+                    temperature: float = 1.0, top_k: Optional[int] = None,
+                    stop_token: Optional[int] = None):
   """
   Returns a JIT-compiled generation function with static arguments
   baked into the closure.
@@ -52,6 +55,16 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
     context_length: Context window size
     temperature: Sampling temperature (default 1.0). Higher values make output more random,
                  lower values make it more deterministic. Use 0.0 for greedy sampling.
+    top_k: If set, sample only from the k highest-scoring tokens. Without it a
+           small model spends a real share of its probability mass on the tail
+           of a 50k vocabulary, which is where most visibly broken tokens come
+           from. Ignored when temperature is 0, since argmax already picks the
+           single best token.
+    stop_token: If set, generation ends as soon as every sequence in the batch
+           has emitted this token (it is included in the output). Instruction
+           tuning supervises the end-of-text token as the stop signal, so a
+           generator that always ran the full max_new_tokens would keep
+           sampling past the end of the answer.
   """
 
   def _generate_impl(params, buffers, token_ids, initial_length, rng_key):
@@ -60,9 +73,15 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
 
     # token_ids is already padded to the right size outside this function
     current_seq = token_ids
+    start_index = jnp.asarray(initial_length, dtype=jnp.int32)
+    limit = start_index + max_new_tokens
 
-    def step_fn(carry, _):
-      current_seq, idx, rng = carry
+    def cond_fn(carry):
+      _, idx, _, done = carry
+      return jnp.logical_and(idx < limit, jnp.logical_not(done))
+
+    def body_fn(carry):
+      current_seq, idx, rng, done = carry
       rng, step_rng = jax.random.split(rng)
 
       # 2. Dynamic Windowing
@@ -107,7 +126,17 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
       batch_indices = jnp.arange(batch_size)
       next_token_logits = logits[batch_indices, last_valid_pos_in_window, :]
 
-      # 4. Temperature Sampling
+      # 4. Top-k filtering, then temperature sampling.
+      # Filtering before the temperature divide rather than after keeps the
+      # two independent: temperature reshapes the surviving k, it does not
+      # decide which tokens survive.
+      if top_k is not None and temperature != 0.0:
+        # top_k needs a static k no larger than the vocabulary.
+        k = min(top_k, next_token_logits.shape[-1])
+        kth_best = jax.lax.top_k(next_token_logits, k)[0][:, -1:]
+        next_token_logits = jnp.where(
+            next_token_logits < kth_best, -jnp.inf, next_token_logits)
+
       if temperature == 0.0:
         # Greedy sampling (argmax)
         new_token = jnp.argmax(next_token_logits, axis=-1, keepdims=True)
@@ -121,12 +150,22 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
       # Write the new token into the specific index of the sequence
       next_seq = jax.lax.dynamic_update_slice(current_seq, new_token, (0, idx))
 
-      return (next_seq, idx + 1, rng), None
+      # 6. Stop condition. Every sequence in the batch has to be finished
+      # before the loop can end, so a batched call runs until its slowest row
+      # stops; the rows that finished early keep sampling past their stop
+      # token and the caller trims them from the decoded text.
+      if stop_token is None:
+        next_done = done
+      else:
+        next_done = jnp.all(new_token == stop_token)
 
-    # 6. Execute Scan
-    # We scan exactly 'max_new_tokens' times
-    init_val = (current_seq, initial_length, rng_key)
-    (final_seq, final_idx, _), _ = jax.lax.scan(step_fn, init_val, None, length=max_new_tokens)
+      return (next_seq, idx + 1, rng, next_done)
+
+    # 7. Execute the loop
+    # A while_loop rather than a scan of max_new_tokens steps, so that hitting
+    # stop_token actually stops the work instead of masking it out.
+    init_val = (current_seq, start_index, rng_key, jnp.bool_(False))
+    final_seq, final_idx, _, _ = jax.lax.while_loop(cond_fn, body_fn, init_val)
 
     # Return the full sequence and the final index (we'll trim outside JIT)
     return final_seq, final_idx
@@ -136,6 +175,14 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
     batch_size, current_len = token_ids.shape
     # Pad to context_length + max_new_tokens
     max_seq_length = context_length + max_new_tokens
+    # Generation writes at positions [current_len, current_len +
+    # max_new_tokens), so a prompt longer than the context window would write
+    # past the buffer -- which dynamic_update_slice clamps rather than
+    # reporting, silently overwriting the tail of the prompt instead.
+    if current_len > context_length:
+      raise ValueError(
+        f"Prompt is {current_len} tokens but the context window is "
+        f"{context_length}. Shorten the prompt before calling the generator.")
     pad_amount = max_seq_length - current_len
     if pad_amount > 0:
       padded_token_ids = jnp.pad(token_ids, ((0, 0), (0, pad_amount)))
@@ -143,7 +190,8 @@ def build_generator(model, max_new_tokens: int, context_length: int, temperature
       padded_token_ids = token_ids
 
     final_seq, final_idx = jitted_impl(params, buffers, padded_token_ids, current_len, rng_key)
-    # Trim to the actual length (original + generated)
+    # Trim to the actual length (original + however many tokens were
+    # generated, which is fewer than max_new_tokens when stop_token was hit).
     return final_seq[:, :final_idx]
 
   # JIT compile the inner implementation

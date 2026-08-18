@@ -10,9 +10,10 @@ Usage:
   python generate_trainer_call.py 10b
   python generate_trainer_call.py 10_000_000_000
   python generate_trainer_call.py 1b
-  python generate_trainer_call.py 8b --config-name large
+  python generate_trainer_call.py 8b --config-name gpt124m_ctx512_fp32
   python generate_trainer_call.py 100m
-  python generate_trainer_call.py 5m --config-name instructions \\
+  python generate_trainer_call.py 5m \\
+      --config-name gpt124m_ctx512_instructions_bf16 \\
       --load-from ./checkpoints_large
 """
 import argparse
@@ -22,17 +23,42 @@ from pathlib import Path
 # Default training configuration
 # Modify these parameters as needed for your training runs
 # Number of checkpoints to create during training
-NUM_CHECKPOINTS = 20
+NUM_CHECKPOINTS = 40
 
 # Number of evaluation/stats points during training
 NUM_EVAL_STATS_POINTS = 100
 
+# Floor under a warmup_frac warmup. Warming up over one or two steps is a step
+# change in learning rate wearing the name of a ramp, so a run too short to
+# clear this floor is better off warming up for a disproportionate share of
+# itself.
+MIN_WARMUP_STEPS = 20
+
+# Presets are named <params>_ctx<context>[_task]_<dtype>. Everything that
+# changes the numerics is on the label rather than inferred:
+#
+# - <params>_ctx<context> identifies the architecture. Parameter count alone
+#   does not: model_configs registers two 124M models, 'gpt-124m-short-context'
+#   at 512 and 'gpt-124m' at 1024. The context here tracks model_name's
+#   context_length, not this preset's max_length -- they are equal in every
+#   preset below, but nothing ties them, and it is the architecture the name is
+#   identifying.
+# - <dtype> is spelled out on every preset, not just the odd one out. Marking
+#   only float32 would leave bfloat16 reading as an unmarked default.
+#
+# They were called 'large'/'large_bf16'/'instructions' until 2026-08-17;
+# 'large' dated from a time when the only other preset was the same model at a
+# 256-token context, and never meant model size -- at 124M this is GPT-2
+# *small*. checkpoint_dir and logdir still say 'large' because they name runs
+# that already exist on disk; the mixture config was renamed with the presets,
+# since a corpus belongs to a training stage rather than to a model size and
+# the same file feeds every pretraining run.
 TRAINING_CONFIGS = {
     # The original pretraining preset, kept as-is so past runs stay
     # reproducible. dtype is pinned to float32 explicitly: trainer.py now
     # defaults to bfloat16, which would otherwise silently change this
-    # preset's numerics. For new pretraining runs use 'large_bf16'.
-    'large': {
+    # preset's numerics. For new pretraining runs use 'gpt124m_ctx512_bf16'.
+    'gpt124m_ctx512_fp32': {
         'batch_size': 10,
         'max_length': 512,
         'learning_rate': 5e-4,
@@ -42,7 +68,7 @@ TRAINING_CONFIGS = {
         'dtype': 'float32',
         'checkpoint_dir': './checkpoints_large',
         'model_name': 'gpt-124m-short-context',
-        'mixture-config': 'mixture_config_large.json',
+        'mixture-config': 'mixture_config_pretrain_v1.json',
         'logdir': './checkpoints/checkpoints_large/',
     },
     # Pretraining retuned for bfloat16 compute, 2026-08-17.
@@ -51,13 +77,13 @@ TRAINING_CONFIGS = {
     # tok/s; 12 gives 96,003 and 32 gives 96,829 -- it plateaus at 16 and falls
     # off past 24, well before the OOM ceiling at 48). 16 x 64 = 1024 sequences
     # = 524,288 tokens per optimizer step, which is what GPT-3 125M and nanoGPT
-    # use; 'large' above is 25x below that at 20,480.
+    # use; 'gpt124m_ctx512_fp32' above is 25x below that at 20,480.
     #
     # Learning rate, warmup and weight decay have to move with the batch: 5e-4
     # at a 20k-token batch is *more* aggressive than 6e-4 at 500k, and 4000
     # warmup steps at this batch would warm up over 2.1B tokens against
     # GPT-3's 375M. See plans/trainer_speed_optimizations.md.
-    'large_bf16': {
+    'gpt124m_ctx512_bf16': {
         'batch_size': 16,
         'max_length': 512,
         'learning_rate': 6e-4,
@@ -67,31 +93,120 @@ TRAINING_CONFIGS = {
         'dtype': 'bfloat16',
         'checkpoint_dir': './checkpoints_large_bf16',
         'model_name': 'gpt-124m-short-context',
-        'mixture-config': 'mixture_config_large.json',
+        'mixture-config': 'mixture_config_pretrain_v1.json',
         'logdir': './checkpoints/checkpoints_large_bf16/',
     },
-    # Fine-tuning keeps the smaller batch: an effective 40 sequences is a
-    # normal SFT batch, and batch 10 measures within noise of 16 anyway
-    # (100,270 vs 100,061 tok/s), so there is nothing to win by changing it.
-    # It does move to bfloat16, which is a pure speed change.
-    'instructions': {
-        'batch_size': 10,
+    # Fine-tuning, retuned 2026-08-17. Until then this preset was field-for-
+    # field 'gpt124m_ctx512_fp32' with a shorter warmup and a different dtype:
+    # its batch, learning rate and weight decay were pretraining values that
+    # had never been chosen for fine-tuning at all.
+    #
+    # batch_size 16 is the measured throughput optimum on the 4090, and
+    # 16 x 4 = 64 examples per optimizer step is a normal SFT batch. Examples
+    # are the unit that matters here, not tokens: mask_prompt puts one example
+    # in one padded 512-token sequence and supervises only its response, so a
+    # step's 32,768 positions carry a few thousand supervised tokens.
+    #
+    # learning_rate 3e-5 replaces 5e-4. --load-from restores parameters only,
+    # leaving the schedule fresh, so fine-tuning ran a full warmup + cosine
+    # curve peaking at 83% of the pretraining peak (6e-4) over weights that had
+    # just decayed to near zero -- a second pretraining run rather than a
+    # fine-tune. 1e-5..5e-5 is the usual range for a full fine-tune at this
+    # size. weight_decay 0.0 replaces 0.03 for the same reason: 0.03 was
+    # 'gpt124m_ctx512_fp32's value, and pretraining itself has since moved to
+    # 0.1, so it now matches nothing.
+    #
+    # Warmup is a fraction rather than a count -- see resolve_warmup_steps.
+    'gpt124m_ctx512_instructions_bf16': {
+        'batch_size': 16,
         'max_length': 512,
-        'learning_rate': 5e-4,
-        'weight_decay': 0.03,
-        'warmup_steps': 40,
+        'learning_rate': 3e-5,
+        'weight_decay': 0.0,
+        'warmup_frac': 0.03,
         'gradient_accumulation_steps': 4,
         'dtype': 'bfloat16',
-        'checkpoint_dir': './checkpoints_large_instructions',
+        'checkpoint_dir': './checkpoints/checkpoints_gpt124m_ctx512_instructions_bf16',
         'model_name': 'gpt-124m-short-context',
         'task_name': 'instruction_tuning',
-        'mixture-config': 'mixture_config_instructions.json',
-        'logdir': './checkpoints/checkpoints_large_instructions/',
+        'mixture-config': 'mixture_config_instructions_v1.json',
+        'logdir': './checkpoints/checkpoints_gpt124m_ctx512_instructions_bf16/',
+    },
+    # GPT-2 medium's shape at a 512 context, 354M trainable parameters.
+    #
+    # batch_size 8 is measured, via bench_dtype.py on the 4090 in bfloat16:
+    #
+    #     micro-batch   peak      tok/s   TFLOPS
+    #        8         16.4 GB    37.4k    91.0
+    #       12         21.0 GB    39.2k    95.5
+    #       16         23.7 GB    38.6k    93.9
+    #
+    # 8 is not the ceiling -- 12 and 16 do fit, but only with
+    # XLA_PYTHON_CLIENT_MEM_FRACTION raised from its 0.75 default, and they buy
+    # nothing. Throughput is flat at 91-95 TFLOPS across the range because the
+    # step is already compute-bound at 8, so 16 x 64 would run ~13.6 s/step
+    # against the 13.44 s measured at 8 x 128 -- marginally worse, with ~0.7
+    # GiB of headroom left for eval and checkpointing over a 35-hour run.
+    # Mixed precision here is compute-only (see model_configs.compute_dtype),
+    # so params, gradients and AdamW moments stay float32 at ~6.1 GiB whatever
+    # the dtype; gradient checkpointing is unused and is the lever that would
+    # actually move this, at ~30% compute.
+    #
+    # Accumulation depth does not affect peak memory: the lax.scan in
+    # trainer.create_train_step keeps activations per micro-batch, and 8 x 128
+    # measured 4 MB above 8 x 4 -- exactly the larger stacked input buffers.
+    #
+    # If the optimum ever moves, hold batch_size x gradient_accumulation_steps
+    # at 1024 so the tokens-per-step figure below does not move with it.
+    #
+    # The rest follows GPT-3 350M, whose shape this is (24 layers, d_model
+    # 1024, 16 heads) and which is the same source the 124M preset takes its
+    # 6e-4 and 0.5M-token batch from:
+    #   - 8 x 128 x 512 = 524,288 tokens per optimizer step, GPT-3's 0.5M.
+    #   - learning_rate 3e-4, half the 125M's 6e-4, as in the paper's table.
+    #   - warmup_steps 715 = GPT-3's 375M warmup tokens / 524,288. Note the
+    #     124M bf16 preset says 200 here while the README documents 715 for the
+    #     same run; that disagreement is untouched, not resolved.
+    'gpt354m_ctx512_bf16': {
+        'batch_size': 8,
+        'max_length': 512,
+        'learning_rate': 3e-4,
+        'weight_decay': 0.1,
+        'warmup_frac': 0.03,
+        'gradient_accumulation_steps': 128,
+        'dtype': 'bfloat16',
+        'checkpoint_dir': './checkpoints/checkpoints_gpt354m_ctx512_bf16',
+        'model_name': 'gpt-354m-short-context',
+        'mixture-config': 'mixture_config_pretrain_v2.json',
+        'logdir': './checkpoints/checkpoints_gpt354m_ctx512_bf16/',
+    },
+    # Fine-tuning the above. The micro-batch drops to 4 and accumulation rises
+    # to 10 for the same memory reason as the pretraining preset.
+    #
+    # STALE, and knowingly so: effective batch 40, learning_rate 2.5e-4 and
+    # weight_decay 0.03 were all derived from the 124M SFT preset as it stood
+    # before 2026-08-17, and that preset has since been retuned -- 2.5e-4 was
+    # "half the 124M's 5e-4", which is now 3e-5. Only the warmup was carried
+    # across. Retune against the 124M preset above (effective batch 64,
+    # learning_rate ~1.5e-5 if the halving rule still holds) before running
+    # this; nothing has, so nothing has been invalidated yet.
+    'gpt354m_ctx512_instructions_bf16': {
+        'batch_size': 4,
+        'max_length': 512,
+        'learning_rate': 2.5e-4,
+        'weight_decay': 0.03,
+        'warmup_frac': 0.03,
+        'gradient_accumulation_steps': 10,
+        'dtype': 'bfloat16',
+        'checkpoint_dir': './checkpoints_gpt354m_ctx512_instructions',
+        'model_name': 'gpt-354m-short-context',
+        'task_name': 'instruction_tuning',
+        'mixture-config': 'mixture_config_instructions_v1.json',
+        'logdir': './checkpoints/checkpoints_gpt354m_ctx512_instructions/',
     },
 }
 
 # Preset used when --config-name is omitted.
-DEFAULT_CONFIG = 'large_bf16'
+DEFAULT_CONFIG = 'gpt124m_ctx512_bf16'
 
 
 def checkpoint_step(path):
@@ -170,7 +285,8 @@ def calculate_steps(total_tokens, batch_size, max_length, grad_accum=1):
     at the 64 the bfloat16 preset needs, where asking for 10b would have
     emitted a run streaming 640B tokens. Budgets recorded before this date are
     grad_accum times smaller than the number that reproduces them: the
-    documented 390,625-step 'large' run was recorded as 2b and is now 8b.
+    documented 390,625-step 'gpt124m_ctx512_fp32' run was recorded as 2b and
+    is now 8b.
 
     Args:
         total_tokens: Tokens to stream over the whole run
@@ -182,6 +298,50 @@ def calculate_steps(total_tokens, batch_size, max_length, grad_accum=1):
         Number of optimizer steps
     """
     return total_tokens // (batch_size * grad_accum * max_length)
+
+
+def resolve_warmup_steps(steps, config):
+    """Resolve a preset's warmup declaration into a step count for this run.
+
+    A preset declares its warmup exactly one of two ways:
+
+    - 'warmup_frac', a share of the run. Fine-tuning presets use this because
+      their length is whatever the token budget buys, and a literal count means
+      a different schedule at every budget: 40 steps is 16% of a 5m run and
+      0.8% of a 100m one, under the same preset name.
+    - 'warmup_steps', a literal count. Pretraining presets use this because
+      their warmups are sized against GPT-3's 375M warmup *tokens*, a fixed
+      quantity that a share of the run would not track.
+
+    Either way the answer is capped at a quarter of the run: trainer.py rejects
+    warmup >= train_steps outright, since the cosine decay would have nothing
+    left to decay over, and anything approaching that is a warmup-only run.
+
+    Args:
+        steps: Optimizer steps the run will take
+        config: Preset, setting exactly one of warmup_frac / warmup_steps
+
+    Returns:
+        Tuple of (warmup steps, note to print about a cap, or None)
+    """
+    frac = config.get('warmup_frac')
+    literal = config.get('warmup_steps')
+    if (frac is None) == (literal is None):
+        raise SystemExit(
+            f"A preset sets exactly one of 'warmup_frac' or 'warmup_steps'; "
+            f"this one sets {'both' if frac is not None else 'neither'}.")
+
+    wanted = literal if frac is None else max(MIN_WARMUP_STEPS,
+                                              round(frac * steps))
+
+    capped = min(wanted, steps // 4)
+    if capped == wanted:
+        return wanted, None
+    if frac is None:
+        return capped, (f"NOTE: {steps} steps is too short for the preset's "
+                        f"{wanted} warmup steps; using {capped}.")
+    return capped, (f"NOTE: {steps} steps is too short to warm up over the "
+                    f"{MIN_WARMUP_STEPS}-step minimum; using {capped}.")
 
 
 def calculate_training_frequencies(steps):
@@ -275,7 +435,7 @@ Examples:
   python generate_trainer_call.py 10b
   python generate_trainer_call.py 10_000_000_000
   python generate_trainer_call.py 1b
-  python generate_trainer_call.py 8b --config-name large
+  python generate_trainer_call.py 8b --config-name gpt124m_ctx512_fp32
   python generate_trainer_call.py 100m
 """
     )
@@ -296,7 +456,7 @@ Examples:
     parser.add_argument('--load-from', type=str, default=None,
                         help='Directory of the pretraining run to start from '
                              '(or a checkpoint_*.pkl directly). Required for '
-                             '--config-name instructions: fine-tuning a '
+                             'the *_instructions presets: fine-tuning a '
                              'randomly initialized model is not fine-tuning. '
                              'Emitted as trainer.py --load-from, which takes '
                              'the parameters only and leaves the step '
@@ -333,19 +493,15 @@ Examples:
             f"(batch-size {batch_size} x gradient-accumulation-steps "
             f"{grad_accum} x max-length {max_length}).")
 
-    # A preset's warmup is sized for its usual run length, so a short budget
-    # can ask for more warmup than the run has steps -- which the trainer
-    # rejects, because the cosine decay would have nothing left to decay over.
-    # Capping at a quarter of the run leaves the documented budgets untouched
-    # (large: 4,000 of 390,625; instructions: 40 of 250) and only fires where
-    # the preset genuinely does not fit.
-    preset_warmup = config.get('warmup_steps')
-    if preset_warmup is not None:
-        warmup_steps = min(preset_warmup, max(1, steps // 4))
-        if warmup_steps != preset_warmup:
-            print(f"NOTE: {steps} steps is too short for the preset's "
-                  f"{preset_warmup} warmup steps; using {warmup_steps}.")
-        config['warmup_steps'] = warmup_steps
+    # Warmup is resolved against the run length rather than copied through, so
+    # a fine-tuning preset warms up over the same share of every budget. The
+    # declaration is replaced by the resolved count: warmup_frac is a preset
+    # field, not a trainer.py flag, and must not reach the command line.
+    warmup_steps, warmup_note = resolve_warmup_steps(steps, config)
+    if warmup_note:
+        print(warmup_note)
+    config.pop('warmup_frac', None)
+    config['warmup_steps'] = warmup_steps
 
     tokens_per_step = batch_size * max_length
     effective_batch = batch_size * grad_accum
@@ -370,6 +526,8 @@ Examples:
     print(f"Tokens per step:          {tokens_per_step:,}")
     print(f"Effective tokens/step:    {effective_tokens_per_step:,}")
     print(f"Training steps:           {steps:,}")
+    print(f"Warmup steps:             {warmup_steps:,} "
+          f"({100 * warmup_steps / steps:.1f}% of the run)")
     print(f"Eval/stats every:         {eval_every:,} steps (~{NUM_EVAL_STATS_POINTS} total)")
     print(f"Checkpoint every:         {checkpoint_every:,} steps (~{NUM_CHECKPOINTS} total)")
     print(f"Model:                    {config['model_name']}")

@@ -97,6 +97,15 @@
     cursor: pointer;
   }
   button:hover { color: var(--text-primary); border-color: var(--axis); }
+  /* A scale toggle has to read as a state, not an action: the pressed look is
+     the difference between "we are in log" and "click for log". */
+  .toggle { font-variant-numeric: tabular-nums; }
+  .toggle[aria-pressed="true"] {
+    color: var(--surface-1);
+    background: var(--series-1);
+    border-color: var(--series-1);
+  }
+  .toggle[aria-pressed="true"]:hover { color: var(--surface-1); border-color: var(--series-1); }
 
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .chip {
@@ -125,7 +134,8 @@
   .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 6px; }
   .btns { display: flex; gap: 6px; flex: none; }
   .chart-wrap { position: relative; height: 190px; }
-  canvas { width: 100%; height: 100%; display: block; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  canvas.panning { cursor: grabbing; }
 
   .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 11px; color: var(--text-secondary); }
   .legend span { display: inline-flex; align-items: center; gap: 5px; }
@@ -221,6 +231,7 @@
     <div>
       <h1>alpha · training stats</h1>
       <div class="subtle mono" id="root">loading…</div>
+      <div class="subtle">charts: scroll to zoom steps · shift+scroll to zoom values · drag to pan · double-click to fit</div>
     </div>
     <div class="row">
       <label class="control">smoothing
@@ -376,22 +387,43 @@ class LineChart {
     // before setSeries(), which is what redraws.
     this.markers = [];
     this.canvas = document.createElement('canvas');
+    this.canvas.title = 'scroll to zoom steps · shift+scroll to zoom values · ' +
+                        'drag to pan · double-click to fit';
     this.tooltip = document.createElement('div');
     this.tooltip.className = 'tooltip';
     container.appendChild(this.canvas);
     container.appendChild(this.tooltip);
     this.hover = null;
+    // Zoom as {xMin, xMax, y}: a step window, plus either an explicit y range
+    // {y0, y1} in the axis' own space (log10 when the axis is log) or null,
+    // meaning y refits to whatever the step window contains. null overall is
+    // "fit everything", which is what a live chart keeps doing as it grows.
+    this.view = null;
+    this.window = null;   // the window on screen now; where a gesture starts
+    this.dataX = null;    // step extent of the data, for deciding "fully zoomed out"
+    this.geom = null;     // last on-screen geometry, for pixel -> data mapping
+    this.drag = null;
 
     this.canvas.addEventListener('mousemove', (event) => {
+      if (this.drag) return;   // panning owns the pointer; handled on window
       const rect = this.canvas.getBoundingClientRect();
       this.hover = { x: event.clientX - rect.left, y: event.clientY - rect.top };
       this.draw();
     });
     this.canvas.addEventListener('mouseleave', () => {
+      if (this.drag) return;
       this.hover = null;
       this.tooltip.style.opacity = 0;
       this.draw();
     });
+    this.canvas.addEventListener('wheel', (event) => this._onWheel(event), { passive: false });
+    this.canvas.addEventListener('mousedown', (event) => this._onDown(event));
+    this.canvas.addEventListener('dblclick', () => this.resetZoom());
+    this._onMove = (event) => this._onDrag(event);
+    this._onUp = () => this._endDrag();
+    window.addEventListener('mousemove', this._onMove);
+    window.addEventListener('mouseup', this._onUp);
+
     this.observer = new ResizeObserver(() => this.draw());
     this.observer.observe(container);
   }
@@ -401,8 +433,119 @@ class LineChart {
     this.draw();
   }
 
+  /**
+   * Switch the y axis between linear and log.
+   *
+   * Any zoom is dropped: the window is stored in the axis' own space, so a
+   * range picked on one scale means something else entirely on the other.
+   */
+  setLog(log) {
+    if (!!log === !!this.opts.log) return;
+    this.opts.log = !!log;
+    this.view = null;
+    this.draw();
+  }
+
+  resetZoom() {
+    if (!this.view) return;
+    this.view = null;
+    this.draw();
+  }
+
   destroy() {
     this.observer.disconnect();
+    window.removeEventListener('mousemove', this._onMove);
+    window.removeEventListener('mouseup', this._onUp);
+  }
+
+  /* ---------- zoom and pan ---------- */
+
+  /** Drop a zoom that has grown back past the data, so the chart resumes fitting. */
+  _settle(view) {
+    const data = this.dataX;
+    if (!view.y && data && view.xMin <= data.xMin && view.xMax >= data.xMax) {
+      this.view = null;
+    } else {
+      this.view = view;
+    }
+    this.draw();
+  }
+
+  _onWheel(event) {
+    const geom = this.geom, base = this.window;
+    if (!geom || !base) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const px = event.clientX - rect.left;
+    const py = event.clientY - rect.top;
+    // Over the axis gutters the page keeps its scroll: zooming there would be
+    // an accident, and the card is often taller than the viewport.
+    if (px < geom.pad.left || px > geom.pad.left + geom.width) return;
+    event.preventDefault();
+
+    const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+    const factor = Math.min(5, Math.max(0.2, Math.exp(-delta * 0.0015)));
+    this.hover = { x: px, y: py };
+
+    // Shift takes over the value axis; plain scrolling narrows the step window
+    // and lets y refit to it, so zooming in never scrolls the curve off screen.
+    if (event.shiftKey) {
+      const ay = base.y0 + ((geom.pad.top + geom.height - py) / geom.height) * (base.y1 - base.y0);
+      const y0 = ay - (ay - base.y0) / factor;
+      const y1 = ay + (base.y1 - ay) / factor;
+      if (!(y1 > y0)) return;
+      this._settle({ xMin: base.xMin, xMax: base.xMax, y: { y0, y1 } });
+      return;
+    }
+
+    // Zoom about the cursor so the step under it stays put.
+    const ax = base.xMin + ((px - geom.pad.left) / geom.width) * (base.xMax - base.xMin);
+    const xMin = ax - (ax - base.xMin) / factor;
+    const xMax = ax + (base.xMax - ax) / factor;
+    if (!(xMax > xMin)) return;
+    // Below a step or so of span there is nothing left to reveal.
+    if (factor > 1 && this.dataX && xMax - xMin < (this.dataX.xMax - this.dataX.xMin) * 1e-5) return;
+    this._settle({ xMin, xMax, y: this.view ? this.view.y : null });
+  }
+
+  _onDown(event) {
+    if (event.button !== 0 || !this.geom || !this.window) return;
+    event.preventDefault();
+    this.drag = {
+      x: event.clientX,
+      y: event.clientY,
+      window: { ...this.window },
+      // y only pans once it has been pinned by hand; otherwise it is refitting
+      // to the step window and dragging it would fight that.
+      panY: !!(this.view && this.view.y),
+      moved: false,
+    };
+    this.canvas.classList.add('panning');
+    this.hover = null;
+    this.tooltip.style.opacity = 0;
+    this.draw();
+  }
+
+  _onDrag(event) {
+    if (!this.drag || !this.geom) return;
+    // A couple of pixels of slop keeps a plain click from nudging the window.
+    if (!this.drag.moved && Math.abs(event.clientX - this.drag.x) < 2 &&
+        Math.abs(event.clientY - this.drag.y) < 2) return;
+    this.drag.moved = true;
+    const start = this.drag.window;
+    const dx = ((event.clientX - this.drag.x) / this.geom.width) * (start.xMax - start.xMin);
+    const dy = ((event.clientY - this.drag.y) / this.geom.height) * (start.y1 - start.y0);
+    // The grabbed point follows the cursor: the window moves the other way.
+    this._settle({
+      xMin: start.xMin - dx,
+      xMax: start.xMax - dx,
+      y: this.drag.panY ? { y0: start.y0 + dy, y1: start.y1 + dy } : null,
+    });
+  }
+
+  _endDrag() {
+    if (!this.drag) return;
+    this.drag = null;
+    this.canvas.classList.remove('panning');
   }
 
   /** Points as drawn: smoothing applied, non-positive dropped on a log axis. */
@@ -422,46 +565,68 @@ class LineChart {
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, rect.width, rect.height);
-    this.render(ctx, rect.width, rect.height, this.hover);
+    this.render(ctx, rect.width, rect.height, this.hover, true);
   }
 
   /**
    * Draw the chart into any 2D context at a given size.
    *
    * Kept separate from draw() so an export can render the same chart, at its
-   * own size and without the hover layer, onto an off-screen canvas.
+   * own size and without the hover layer, onto an off-screen canvas. Only the
+   * on-screen pass records geometry (`store`); an export must not leave the
+   * pointer maths pointing at an off-screen canvas' dimensions.
    */
-  render(ctx, viewWidth, viewHeight, hover) {
+  render(ctx, viewWidth, viewHeight, hover, store) {
     const rect = { width: viewWidth, height: viewHeight };
     const drawn = this.series.map((s) => ({ ...s, drawnPoints: this._drawn(s) }));
     const all = drawn.flatMap((s) => s.drawnPoints);
     if (!all.length) {
+      if (store) { this.geom = null; this.window = null; this.dataX = null; }
       ctx.fillStyle = cssVar('--text-muted');
       ctx.font = '12px system-ui, sans-serif';
       ctx.fillText('no data', 8, rect.height / 2);
       return;
     }
 
-    const pad = { left: 52, right: 12, top: 10, bottom: 24 };
+    // The top strip carries the scale and zoom labels, so it is taller than the
+    // hairline of headroom the series alone would need.
+    const pad = { left: 52, right: 12, top: 16, bottom: 24 };
     const width = rect.width - pad.left - pad.right;
     const height = rect.height - pad.top - pad.bottom;
 
-    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
-    for (const [x, y] of all) {
+    let xMin = Infinity, xMax = -Infinity;
+    for (const [x] of all) {
       if (x < xMin) xMin = x;
       if (x > xMax) xMax = x;
-      if (y < yMin) yMin = y;
-      if (y > yMax) yMax = y;
-    }
-    // Raw points sit outside the smoothed envelope, so scale to them too.
-    for (const s of drawn) {
-      for (const [, y] of s.points) {
-        if (this.opts.log && y <= 0) continue;
-        if (y < yMin) yMin = y;
-        if (y > yMax) yMax = y;
-      }
     }
     if (xMax === xMin) xMax = xMin + 1;
+    const dataX = { xMin, xMax };
+    if (store) this.dataX = dataX;
+    if (this.view) { xMin = this.view.xMin; xMax = this.view.xMax; }
+
+    /**
+     * Value extent over the step window, so zooming in on a flat tail expands
+     * it instead of leaving it pinned against the whole run's range. Raw points
+     * sit outside the smoothed envelope, so they count too. `windowed` false
+     * falls back to the whole series, for a window that has landed in a gap.
+     */
+    const extent = (windowed) => {
+      let lo = Infinity, hi = -Infinity;
+      for (const s of drawn) {
+        for (const points of [s.drawnPoints, s.points]) {
+          for (const [x, y] of points) {
+            if (windowed && (x < xMin || x > xMax)) continue;
+            if (this.opts.log && y <= 0) continue;
+            if (y < lo) lo = y;
+            if (y > hi) hi = y;
+          }
+        }
+      }
+      return [lo, hi];
+    };
+    let [yMin, yMax] = extent(true);
+    if (!isFinite(yMin)) [yMin, yMax] = extent(false);
+    if (!isFinite(yMin)) { yMin = 0; yMax = 1; }
     if (yMax === yMin) { yMax = yMin + Math.abs(yMin || 1) * 0.1; yMin -= Math.abs(yMin || 1) * 0.1; }
 
     const log = !!this.opts.log && yMin > 0;
@@ -469,12 +634,24 @@ class LineChart {
     let y0 = ty(yMin), y1 = ty(yMax);
     const padY = (y1 - y0) * 0.08;
     y0 -= padY; y1 += padY;
+    if (this.view && this.view.y) { y0 = this.view.y.y0; y1 = this.view.y.y1; }
+
+    // What is on screen now, which is where the next gesture starts from.
+    if (store) {
+      this.window = { xMin, xMax, y0, y1 };
+      this.geom = { pad, width, height };
+    }
 
     const xScale = (x) => pad.left + ((x - xMin) / (xMax - xMin)) * width;
     const yScale = (y) => pad.top + height - ((ty(y) - y0) / (y1 - y0)) * height;
 
     // Grid and axes stay recessive: hairlines, muted labels.
-    const yTicks = log ? logTicks(yMin, yMax) : niceTicks(y0, y1, 4);
+    let yTicks = log ? logTicks(Math.pow(10, y0), Math.pow(10, y1)) : niceTicks(y0, y1, 4);
+    // A decade-and-a-third grid runs out once a log axis is zoomed inside one
+    // decade; fall back to plain ticks over the visible values.
+    if (log && yTicks.length < 3) {
+      yTicks = niceTicks(Math.pow(10, y0), Math.pow(10, y1), 4).filter((v) => v > 0);
+    }
     ctx.font = '10px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
     for (const tick of yTicks) {
@@ -509,6 +686,15 @@ class LineChart {
     ctx.textAlign = 'left';
     ctx.fillStyle = cssVar('--text-muted');
     ctx.fillText('step', 2, pad.top + height + 7);
+
+    // Which y scale is in force, named on the chart itself: a log axis is easy
+    // to mistake for a flattening curve when only a button records the mode.
+    ctx.fillText(log ? 'log y' : 'linear y', 2, 1);
+    if (this.view && store) {
+      ctx.textAlign = 'right';
+      ctx.fillText('zoomed · double-click to fit', pad.left + width, 1);
+      ctx.textAlign = 'left';
+    }
 
     ctx.save();
     ctx.beginPath();
@@ -564,11 +750,13 @@ class LineChart {
     }
     ctx.restore();
 
-    if (hover) this._drawHover(ctx, drawn, { pad, width, height, xScale, yScale, rect }, hover);
+    if (hover) {
+      this._drawHover(ctx, drawn, { pad, width, height, xScale, yScale, rect, xMin, xMax }, hover);
+    }
   }
 
   _drawHover(ctx, drawn, geom, hover) {
-    const { pad, width, height, xScale, yScale, rect } = geom;
+    const { pad, width, height, xScale, yScale, rect, xMin, xMax } = geom;
     const hx = hover.x;
     if (hx < pad.left || hx > pad.left + width) {
       this.tooltip.style.opacity = 0;
@@ -581,6 +769,8 @@ class LineChart {
       if (!s.drawnPoints.length) continue;
       let best = null, bestDistance = Infinity;
       for (const point of s.drawnPoints) {
+        // Zoomed in, only what is on screen can be read off the chart.
+        if (point[0] < xMin || point[0] > xMax) continue;
         const distance = Math.abs(xScale(point[0]) - hx);
         if (distance < bestDistance) { bestDistance = distance; best = point; }
       }
@@ -591,6 +781,10 @@ class LineChart {
     }
     if (!hits.length) { this.tooltip.style.opacity = 0; return; }
 
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pad.left, pad.top - 2, width, height + 4);
+    ctx.clip();
     ctx.strokeStyle = cssVar('--axis');
     ctx.lineWidth = 1;
     ctx.setLineDash([3, 3]);
@@ -612,6 +806,7 @@ class LineChart {
       ctx.fillStyle = hit.series.color;
       ctx.fill();
     }
+    ctx.restore();
 
     const format = this.opts.yFormat || ((v) => fmtNumber(v, 4));
     const rows = hits.map((hit) => `
@@ -966,19 +1161,22 @@ function renderCharts() {
         head.className = 'card-head';
         const title = document.createElement('h3');
         title.textContent = metric;
+        // The button names the scale in force rather than the scale it would
+        // switch to: reading the chart wrongly is worse than an extra click.
         const logButton = document.createElement('button');
-        logButton.textContent = 'log y';
+        logButton.className = 'toggle';
         const markLog = () => {
-          logButton.setAttribute('aria-pressed', state.logScale.has(metric));
-          logButton.style.color = state.logScale.has(metric) ? cssVar('--text-primary') : '';
-          logButton.style.borderColor = state.logScale.has(metric) ? cssVar('--axis') : '';
+          const on = state.logScale.has(metric);
+          logButton.setAttribute('aria-pressed', on);
+          logButton.textContent = on ? 'y: log' : 'y: linear';
+          logButton.title = on ? 'Log y axis — click for linear'
+                               : 'Linear y axis — click for log';
         };
         logButton.onclick = () => {
           if (state.logScale.has(metric)) state.logScale.delete(metric);
           else state.logScale.add(metric);
           markLog();
-          entry.chart.opts.log = state.logScale.has(metric);
-          entry.chart.draw();
+          entry.chart.setLog(state.logScale.has(metric));
         };
         markLog();
         const buttons = document.createElement('div');
@@ -1008,7 +1206,7 @@ function renderCharts() {
           points: run.scalars[metric].map((p) => [p[0], p[2]]),
         }));
       entry.chart.opts.smoothing = state.smoothing;
-      entry.chart.opts.log = state.logScale.has(metric);
+      entry.chart.setLog(state.logScale.has(metric));
       entry.chart.markers = runs.flatMap((run) => (run.checkpoints || [])
         .map((ckpt) => ({ x: ckpt.step, color: runColor(run) })));
       entry.chart.setSeries(series);

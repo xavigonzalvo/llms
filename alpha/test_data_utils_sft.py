@@ -519,7 +519,7 @@ def test_shipped_instruction_config_is_valid():
   # this module can render, and resolve its local source. Path is relative to
   # this file so the test does not depend on the working directory.
   config = sft.SFTMixtureConfig(
-    Path(__file__).parent / 'mixture_config_instructions.json')
+    Path(__file__).parent / 'mixture_config_instructions_v1.json')
   assert sum(config.get_weights()) == pytest.approx(1.0)
   for source in config.sources:
     assert source['template'] in sft.TEMPLATES

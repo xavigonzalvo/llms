@@ -21,10 +21,10 @@ actually reaches the loss -- a wrong 'fields' map usually shows up there as a
 supervised span containing the question rather than the answer.
 
 Usage:
-  python check_mixture.py mixture_config_large.json
-  python check_mixture.py mixture_config_large.json --batches 20
-  python check_mixture.py mixture_config_large.json --sample-chars 600
-  python check_mixture.py mixture_config_instructions.json
+  python check_mixture.py mixture_config_pretrain_v1.json
+  python check_mixture.py mixture_config_pretrain_v1.json --batches 20
+  python check_mixture.py mixture_config_pretrain_v1.json --sample-chars 600
+  python check_mixture.py mixture_config_instructions_v1.json
 """
 import argparse
 import json
@@ -215,7 +215,7 @@ def main():
     formatter_class=argparse.RawDescriptionHelpFormatter,
     epilog=__doc__.split("Usage:")[1])
 
-  parser.add_argument('config', nargs='?', default='mixture_config_large.json',
+  parser.add_argument('config', nargs='?', default='mixture_config_pretrain_v1.json',
                       help='Mixture config JSON (default: %(default)s)')
   parser.add_argument('--batches', type=int, default=5,
                       help='Batches to draw (default: %(default)s)')

@@ -1,8 +1,13 @@
 """Tests for the trainer command generator."""
 
+import re
+
+import jax
 import pytest
 
 import generate_trainer_call as gen
+from lib import model_configs
+from lib.model import GPTModel, create_model_params
 
 
 def touch(directory, *names):
@@ -67,7 +72,8 @@ def test_instructions_config_requires_a_starting_checkpoint(monkeypatch,
                                                             capsys):
   # Without it the command would pretrain from random init for 250 steps.
   monkeypatch.setattr('sys.argv',
-                      ['gen', '1m', '--config-name', 'instructions'])
+                      ['gen', '1m', '--config-name',
+                       'gpt124m_ctx512_instructions_bf16'])
   with pytest.raises(SystemExit, match="needs --load-from"):
     gen.main()
 
@@ -75,12 +81,13 @@ def test_instructions_config_requires_a_starting_checkpoint(monkeypatch,
 def test_instructions_command_carries_load_from(tmp_path, monkeypatch, capsys):
   touch(tmp_path, 'checkpoint_final.pkl')
   monkeypatch.setattr('sys.argv', [
-    'gen', '1m', '--config-name', 'instructions', '--load-from', str(tmp_path)])
+    'gen', '1m', '--config-name', 'gpt124m_ctx512_instructions_bf16',
+    '--load-from', str(tmp_path)])
   gen.main()
   out = capsys.readouterr().out
   assert f"--load-from {tmp_path / 'checkpoint_final.pkl'}" in out
   assert '--task-name instruction_tuning' in out
-  assert '--mixture-config mixture_config_instructions.json' in out
+  assert '--mixture-config mixture_config_instructions_v1.json' in out
 
 
 def test_token_budget_drives_instruction_steps(tmp_path, monkeypatch, capsys):
@@ -89,15 +96,15 @@ def test_token_budget_drives_instruction_steps(tmp_path, monkeypatch, capsys):
 
   def steps_for(budget):
     monkeypatch.setattr('sys.argv', [
-      'gen', budget, '--config-name', 'instructions',
+      'gen', budget, '--config-name', 'gpt124m_ctx512_instructions_bf16',
       '--load-from', str(tmp_path)])
     gen.main()
     out = capsys.readouterr().out
     return int(out.split('--train-steps ')[1].split()[0])
 
-  # batch 10 x accum 4 x length 512 = 20,480 tokens per optimizer step.
-  assert steps_for('5m') == 244
-  assert steps_for('50m') == 2441
+  # batch 16 x accum 4 x length 512 = 32,768 tokens per optimizer step.
+  assert steps_for('5m') == 152
+  assert steps_for('50m') == 1525
   assert steps_for('5m') != 250
 
 
@@ -115,7 +122,9 @@ def warmup_and_steps(tmp_path, monkeypatch, capsys, budget, preset):
     Tuple of (warmup_steps, train_steps, captured stdout)
   """
   argv = ['gen', budget, '--config-name', preset]
-  if preset == 'instructions':
+  # Keyed off the preset's task rather than its name, so a second model's
+  # fine-tuning preset works here without editing this helper.
+  if gen.TRAINING_CONFIGS[preset].get('task_name') == 'instruction_tuning':
     argv += ['--load-from', str(tmp_path)]
   monkeypatch.setattr('sys.argv', argv)
   gen.main()
@@ -125,51 +134,93 @@ def warmup_and_steps(tmp_path, monkeypatch, capsys, budget, preset):
           out)
 
 
-def test_short_run_scales_the_preset_warmup_down(tmp_path, monkeypatch,
-                                                 capsys):
-  # 200k / (10 x 4 x 512) = 9 steps, against the preset's 40 warmup steps. The
-  # trainer rejects warmup >= steps, so the generator must not emit it.
+def test_fine_tuning_warmup_tracks_the_budget(tmp_path, monkeypatch, capsys):
+  """The point of warmup_frac: one preset, one schedule shape, any budget.
+
+  A literal warmup_steps made the schedule a function of the budget -- the 40
+  this preset used to carry was 16% of a 5m run and 0.8% of a 100m one.
+  """
+  touch(tmp_path, 'checkpoint_final.pkl')
+  # 32,768 tokens per step, warmup_frac 0.03.
+  for budget, steps_expected, warmup_expected in [('50m', 1525, 46),
+                                                  ('200m', 6103, 183),
+                                                  ('1b', 30517, 916)]:
+    warmup, steps, out = warmup_and_steps(tmp_path, monkeypatch, capsys,
+                                          budget,
+                                          'gpt124m_ctx512_instructions_bf16')
+    assert (steps, warmup) == (steps_expected, warmup_expected), budget
+    assert f'({100 * warmup / steps:.1f}% of the run)' in out
+    assert 'NOTE:' not in out
+
+
+def test_short_run_falls_back_to_the_warmup_floor(tmp_path, monkeypatch,
+                                                  capsys):
+  # 5m / 32,768 = 152 steps. 3% of that is 5, which is a step change in LR
+  # rather than a ramp, so MIN_WARMUP_STEPS takes over.
+  touch(tmp_path, 'checkpoint_final.pkl')
+  warmup, steps, out = warmup_and_steps(tmp_path, monkeypatch, capsys, '5m',
+                                        'gpt124m_ctx512_instructions_bf16')
+  assert (steps, warmup) == (152, gen.MIN_WARMUP_STEPS)
+  assert 'NOTE:' not in out
+
+
+def test_run_too_short_for_the_floor_is_capped(tmp_path, monkeypatch, capsys):
+  # 200k / 32,768 = 6 steps, under the 20-step floor. The trainer rejects
+  # warmup >= steps, so the generator must cap rather than emit the floor.
   touch(tmp_path, 'checkpoint_final.pkl')
   warmup, steps, out = warmup_and_steps(tmp_path, monkeypatch, capsys, '200k',
-                                        'instructions')
-  assert steps == 9
-  assert warmup == 2
-  assert warmup < steps
-  assert 'too short for the preset' in out
+                                        'gpt124m_ctx512_instructions_bf16')
+  assert (steps, warmup) == (6, 1)
+  assert 'too short to warm up over the 20-step minimum' in out
 
 
 def test_warmup_never_reaches_the_step_count(tmp_path, monkeypatch, capsys):
+  # trainer.py raises unless train_steps > warmup_steps. 60k buys a single
+  # step, where the only warmup that satisfies that is 0.
   touch(tmp_path, 'checkpoint_final.pkl')
-  for budget in ['60k', '100k', '200k', '500k', '1m', '5m']:
+  for budget in ['60k', '100k', '200k', '500k', '1m', '5m', '50m']:
     warmup, steps, _ = warmup_and_steps(tmp_path, monkeypatch, capsys, budget,
-                                        'instructions')
-    assert 1 <= warmup < steps, f"{budget}: warmup {warmup}, steps {steps}"
+                                        'gpt124m_ctx512_instructions_bf16')
+    assert 0 <= warmup < steps, f"{budget}: warmup {warmup}, steps {steps}"
 
 
-def test_adequate_budget_keeps_the_preset_warmup(tmp_path, monkeypatch,
-                                                 capsys):
+def test_warmup_frac_never_reaches_the_command_line(tmp_path, monkeypatch,
+                                                    capsys):
+  # It is a preset field, not a trainer.py flag: the generic key -> --flag loop
+  # would otherwise emit --warmup-frac 0.03 and trainer.py would reject it.
   touch(tmp_path, 'checkpoint_final.pkl')
-  # The cap is steps // 4, so keeping the preset's 40 needs >= 160 steps,
-  # i.e. >= 3.3M tokens at 20,480 per step.
-  for budget in ['5m', '50m']:
-    warmup, _, out = warmup_and_steps(tmp_path, monkeypatch, capsys, budget,
-                                      'instructions')
-    assert warmup == 40
-    assert 'too short for the preset' not in out
+  _, _, out = warmup_and_steps(tmp_path, monkeypatch, capsys, '50m',
+                               'gpt124m_ctx512_instructions_bf16')
+  assert '--warmup-frac' not in out
+
+
+def test_every_preset_declares_exactly_one_kind_of_warmup(monkeypatch, capsys):
+  # resolve_warmup_steps refuses both and neither, so a preset carrying a
+  # leftover warmup_steps beside a new warmup_frac fails at generation time
+  # rather than silently picking one.
+  for name, config in gen.TRAINING_CONFIGS.items():
+    declared = [k for k in ('warmup_frac', 'warmup_steps') if k in config]
+    assert len(declared) == 1, f"{name} declares {declared}"
+
+  for broken in [{'warmup_frac': 0.03, 'warmup_steps': 40}, {}]:
+    with pytest.raises(SystemExit, match='exactly one'):
+      gen.resolve_warmup_steps(1000, broken)
 
 
 def test_documented_pretraining_warmup_is_unchanged(monkeypatch, capsys):
   # 8b, not the 2b this run was originally recorded as: since 2026-08-17 a
   # budget counts tokens streamed rather than micro-batches, and the run
   # streamed 4x what it asked for. Same 390,625 steps, same command.
-  warmup, steps, _ = warmup_and_steps(None, monkeypatch, capsys, '8b', 'large')
+  warmup, steps, _ = warmup_and_steps(None, monkeypatch, capsys, '8b',
+                                      'gpt124m_ctx512_fp32')
   assert (warmup, steps) == (4000, 390625)
 
 
 def test_budget_smaller_than_one_step_is_refused(tmp_path, monkeypatch):
   touch(tmp_path, 'checkpoint_final.pkl')
   monkeypatch.setattr('sys.argv', [
-    'gen', '1k', '--config-name', 'instructions', '--load-from', str(tmp_path)])
+    'gen', '1k', '--config-name', 'gpt124m_ctx512_instructions_bf16',
+    '--load-from', str(tmp_path)])
   with pytest.raises(SystemExit, match="less than one step"):
     gen.main()
 
@@ -178,18 +229,20 @@ def test_summary_reports_streamed_tokens_and_examples(tmp_path, monkeypatch,
                                                       capsys):
   touch(tmp_path, 'checkpoint_final.pkl')
   monkeypatch.setattr('sys.argv', [
-    'gen', '5m', '--config-name', 'instructions', '--load-from', str(tmp_path)])
+    'gen', '5m', '--config-name', 'gpt124m_ctx512_instructions_bf16',
+    '--load-from', str(tmp_path)])
   gen.main()
   out = capsys.readouterr().out
-  # 244 steps x effective batch 40 x length 512, and 244 x 40 examples.
-  assert 'Tokens actually streamed: 4,997,120' in out
-  assert 'Examples drawn:           9,760' in out
+  # 152 steps x effective batch 64 x length 512, and 152 x 64 examples.
+  assert 'Tokens actually streamed: 4,980,736' in out
+  assert 'Examples drawn:           9,728' in out
 
 
 def test_streamed_tokens_now_land_on_the_requested_budget(monkeypatch, capsys):
   # The whole point of folding grad_accum into the steps formula: what comes
   # out matches what was asked for, short only of one partial step.
-  monkeypatch.setattr('sys.argv', ['gen', '8b', '--config-name', 'large'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '8b', '--config-name', 'gpt124m_ctx512_fp32'])
   gen.main()
   out = capsys.readouterr().out
   assert 'Tokens actually streamed: 8,000,000,000' in out
@@ -197,7 +250,8 @@ def test_streamed_tokens_now_land_on_the_requested_budget(monkeypatch, capsys):
 
 
 def test_pretraining_summary_omits_the_example_count(monkeypatch, capsys):
-  monkeypatch.setattr('sys.argv', ['gen', '8b', '--config-name', 'large'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '8b', '--config-name', 'gpt124m_ctx512_fp32'])
   gen.main()
   assert 'Examples drawn' not in capsys.readouterr().out
 
@@ -206,17 +260,19 @@ def test_documented_pretraining_budget_is_unchanged(monkeypatch, capsys):
   # The README and release_weights record 390,625 steps for this run; the
   # steps formula must keep producing it. The budget that names it changed
   # from 2b to 8b on 2026-08-17 -- see calculate_steps.
-  monkeypatch.setattr('sys.argv', ['gen', '8b', '--config-name', 'large'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '8b', '--config-name', 'gpt124m_ctx512_fp32'])
   gen.main()
   assert '--train-steps 390625' in capsys.readouterr().out
 
 
 def test_pretraining_command_needs_no_checkpoint(monkeypatch, capsys):
-  monkeypatch.setattr('sys.argv', ['gen', '2b', '--config-name', 'large'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '2b', '--config-name', 'gpt124m_ctx512_fp32'])
   gen.main()
   out = capsys.readouterr().out
   assert '--load-from' not in out
-  assert '--mixture-config mixture_config_large.json' in out
+  assert '--mixture-config mixture_config_pretrain_v1.json' in out
 
 
 def test_config_name_defaults_to_a_real_preset(monkeypatch, capsys):
@@ -231,7 +287,8 @@ def test_config_name_defaults_to_a_real_preset(monkeypatch, capsys):
 def test_bf16_preset_hits_the_target_tokens_per_step(monkeypatch, capsys):
   # 16 x 64 x 512 = 524,288, the GPT-3 125M / nanoGPT batch. 10B tokens of it
   # is the 19,073 steps recorded in plans/trainer_speed_optimizations.md.
-  monkeypatch.setattr('sys.argv', ['gen', '10b', '--config-name', 'large_bf16'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '10b', '--config-name', 'gpt124m_ctx512_bf16'])
   gen.main()
   out = capsys.readouterr().out
   assert 'Effective tokens/step:    524,288' in out
@@ -240,10 +297,68 @@ def test_bf16_preset_hits_the_target_tokens_per_step(monkeypatch, capsys):
   assert '--gradient-accumulation-steps 64' in out
 
 
+# --- The preset naming scheme ----------------------------------------------
+
+def test_every_preset_name_matches_what_it_configures(monkeypatch, capsys):
+  """<params>_ctx<context>[_task]_<dtype> has to describe the actual preset.
+
+  The name is the only thing most callers read, so a preset whose name and
+  contents disagree is worse than one with no name at all. This checks the two
+  components that can silently drift: the context, against the context_length
+  of the architecture model_name selects, and the dtype.
+  """
+  for name, config in gen.TRAINING_CONFIGS.items():
+    params, context, dtype = re.match(
+      r'gpt(\d+)m_ctx(\d+)(?:_[a-z]+)*_(bf16|fp32)$', name).groups()
+
+    model = model_configs.get_config(config['model_name'])
+    assert model['context_length'] == int(context), (
+      f"{name} says ctx{context}, but {config['model_name']} has "
+      f"context_length {model['context_length']}")
+
+    expected_dtype = {'bf16': 'bfloat16', 'fp32': 'float32'}[dtype]
+    assert config['dtype'] == expected_dtype, (
+      f"{name} says {dtype}, but the preset sets dtype {config['dtype']}")
+
+    # max_length is a separate knob from the architecture's context_length --
+    # nothing in the trainer ties them -- but a preset training on windows
+    # longer than the model's positional embeddings would fail at the first
+    # batch, so it can never exceed it.
+    assert config['max_length'] <= model['context_length'], (
+      f"{name} trains on {config['max_length']}-token windows, longer than "
+      f"{config['model_name']}'s {model['context_length']}")
+
+
+def test_preset_parameter_counts_are_honest():
+  """The <params> in a preset name is the model's real trainable count.
+
+  Rounded to the nearest million, and measured the way the repo measures it:
+  count_trainable_parameters excludes output_proj, which is where the 124M
+  figure comes from (allocation is 162,616,320).
+  """
+  seen = {}
+  for name, config in gen.TRAINING_CONFIGS.items():
+    claimed = int(re.match(r'gpt(\d+)m_', name).group(1))
+    model_name = config['model_name']
+
+    if model_name not in seen:
+      model_config = model_configs.get_config(model_name)
+      model = GPTModel(model_config)
+      params = create_model_params(jax.random.PRNGKey(0), model, model_config)
+      seen[model_name], _ = model.count_trainable_parameters(params)
+
+    actual_m = round(seen[model_name] / 1_000_000)
+    assert claimed == actual_m, (
+      f"{name} claims {claimed}M, but {model_name} has {seen[model_name]:,} "
+      f"trainable parameters ({actual_m}M)")
+
+
 def test_presets_pin_their_dtype_explicitly(monkeypatch, capsys):
   # trainer.py defaults to bfloat16, so a preset that says nothing would
-  # silently change precision. 'large' exists to reproduce older runs.
-  for preset, dtype in [('large', 'float32'), ('large_bf16', 'bfloat16')]:
+  # silently change precision. 'gpt124m_ctx512_fp32' exists to reproduce
+  # older runs.
+  for preset, dtype in [('gpt124m_ctx512_fp32', 'float32'),
+                        ('gpt124m_ctx512_bf16', 'bfloat16')]:
     monkeypatch.setattr('sys.argv', ['gen', '10b', '--config-name', preset])
     gen.main()
     assert f'--dtype {dtype}' in capsys.readouterr().out
@@ -252,7 +367,8 @@ def test_presets_pin_their_dtype_explicitly(monkeypatch, capsys):
 def test_bf16_preset_writes_to_its_own_directory(monkeypatch, capsys):
   # Sharing checkpoints_large would interleave two runs' checkpoints in one
   # directory, and resolve_checkpoint would then pick across both.
-  monkeypatch.setattr('sys.argv', ['gen', '10b', '--config-name', 'large_bf16'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '10b', '--config-name', 'gpt124m_ctx512_bf16'])
   gen.main()
   out = capsys.readouterr().out
   assert '--checkpoint-dir ./checkpoints_large_bf16' in out
@@ -263,7 +379,7 @@ def test_budget_below_one_accumulated_step_is_refused(monkeypatch):
   # 524,288 tokens per step means a 100k budget buys nothing, even though it
   # is larger than one micro-batch of 8,192.
   monkeypatch.setattr('sys.argv', ['gen', '100k', '--config-name',
-                                   'large_bf16'])
+                                   'gpt124m_ctx512_bf16'])
   with pytest.raises(SystemExit, match='less than one step of 524,288'):
     gen.main()
 
@@ -273,11 +389,13 @@ def test_presets_are_not_mutated_across_calls(tmp_path, monkeypatch, capsys):
   # invocation would inherit the first one's checkpoint.
   touch(tmp_path, 'checkpoint_final.pkl')
   monkeypatch.setattr('sys.argv', [
-    'gen', '1m', '--config-name', 'instructions', '--load-from', str(tmp_path)])
+    'gen', '1m', '--config-name', 'gpt124m_ctx512_instructions_bf16',
+    '--load-from', str(tmp_path)])
   gen.main()
   capsys.readouterr()
 
-  monkeypatch.setattr('sys.argv', ['gen', '2b', '--config-name', 'large'])
+  monkeypatch.setattr('sys.argv',
+                      ['gen', '2b', '--config-name', 'gpt124m_ctx512_fp32'])
   gen.main()
   assert '--load-from' not in capsys.readouterr().out
 

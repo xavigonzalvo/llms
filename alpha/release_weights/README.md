@@ -1,6 +1,6 @@
 # Releases
 
-* checkpoint_148428.tar.gz: trained on large mixture, 512 context, 2B tokens
+* checkpoint_148428.tar.gz: trained on the pretraining mixture, 512 context, 2B tokens
 
     python trainer.py \
       --train-steps 390625 \
@@ -18,8 +18,11 @@
       --checkpoint-every 7812 \
       --stats-every 3906
 
-    Trained before mixture_config_large.json was revised, so that file no longer reproduces this
-    checkpoint. The mixture it actually used was 60% Wikipedia (20231101.en) + 40% FineWeb
+    The command is reproduced as it was run: mixture_config_large.json is today's
+    mixture_config_pretrain_v1.json, renamed 2026-08-17. It was also revised after this run, so that
+    file no longer reproduces this checkpoint either way.
+
+    The mixture it actually used was 60% Wikipedia (20231101.en) + 40% FineWeb
     (CC-MAIN-2024-10) -- both config names implicit at the time, applied by hardcoded defaults in
     data_utils_mixture.py rather than stated in the config file:
 

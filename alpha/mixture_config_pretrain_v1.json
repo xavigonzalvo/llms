@@ -1,4 +1,5 @@
 {
+  "description": "Three registers a small model otherwise never sees together: filtered web text, explanatory prose written for a reader, and encyclopedic fact. Frozen -- to change the mixture, copy this to _v2 and edit that, so a checkpoint's config file still describes the run that produced it.",
   "sources": [
     {
       "name": "fineweb_edu",

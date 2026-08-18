@@ -1,8 +1,11 @@
 """Tests for tokenizer utilities."""
 
 import pytest
+import jax
 import jax.numpy as jnp
-from lib.tokenizer import get_tokenizer, text_to_token_ids, token_ids_to_text
+from lib import model, model_configs
+from lib.tokenizer import (build_generator, get_tokenizer, text_to_token_ids,
+                           token_ids_to_text)
 
 
 @pytest.fixture
@@ -169,6 +172,94 @@ class TestTokenizerProperties:
     for text in texts:
       token_ids = text_to_token_ids(tokenizer, text)
       assert token_ids.dtype == jnp.int32
+
+
+class TestBuildGenerator:
+  """Tests for build_generator's sampling and stopping behaviour."""
+
+  @pytest.fixture(scope='class')
+  def tiny(self):
+    """A randomly initialized two-layer model and its 64-token config."""
+    config = model_configs.get_config('gpt-test')
+    gpt = model.GPTModel(config)
+    params = model.create_model_params(jax.random.PRNGKey(0), gpt, config)
+    return gpt, params, config
+
+  @pytest.fixture(scope='class')
+  def prompt_ids(self):
+    return text_to_token_ids(get_tokenizer(), "Hello world")
+
+  def generate(self, tiny, prompt_ids, seed=1, **kwargs):
+    gpt, params, config = tiny
+    generator = build_generator(
+      gpt, context_length=config['context_length'], **kwargs)
+    return generator(params['params'], params['buffers'], prompt_ids,
+                     jax.random.PRNGKey(seed))
+
+  def test_generates_exactly_max_new_tokens_without_stop_token(
+      self, tiny, prompt_ids):
+    out = self.generate(tiny, prompt_ids, max_new_tokens=8, temperature=0.8)
+    assert out.shape[1] == prompt_ids.shape[1] + 8
+
+  def test_stop_token_ends_generation_early(self, tiny, prompt_ids):
+    # Stop on whatever the greedy model emits first, so the loop has to end
+    # after a single step rather than running the full budget.
+    greedy = self.generate(tiny, prompt_ids, max_new_tokens=5, temperature=0.0)
+    first = int(greedy[0, prompt_ids.shape[1]])
+
+    out = self.generate(tiny, prompt_ids, max_new_tokens=20, temperature=0.0,
+                        stop_token=first)
+    assert out.shape[1] == prompt_ids.shape[1] + 1
+    # The stop token is part of the output; the caller trims it from the text.
+    assert int(out[0, -1]) == first
+
+  def test_stop_token_never_emitted_runs_to_the_budget(self, tiny, prompt_ids):
+    greedy = self.generate(tiny, prompt_ids, max_new_tokens=6, temperature=0.0)
+    generated = set(greedy[0, prompt_ids.shape[1]:].tolist())
+    unused = next(t for t in range(50257) if t not in generated)
+
+    out = self.generate(tiny, prompt_ids, max_new_tokens=6, temperature=0.0,
+                        stop_token=unused)
+    assert out.shape[1] == prompt_ids.shape[1] + 6
+
+  def test_top_k_restricts_sampling_to_the_k_best_tokens(self, tiny,
+                                                         prompt_ids):
+    gpt, params, _ = tiny
+    logits = gpt.apply(params, prompt_ids, train=False)
+    best_five = set(jnp.argsort(logits[0, -1])[-5:].tolist())
+
+    # A high temperature would reach well into the tail without the filter.
+    sampled = {
+      int(self.generate(tiny, prompt_ids, seed=seed, max_new_tokens=1,
+                        temperature=1.5, top_k=5)[0, -1])
+      for seed in range(40)
+    }
+    assert sampled <= best_five
+
+  def test_top_k_of_one_matches_greedy(self, tiny, prompt_ids):
+    greedy = self.generate(tiny, prompt_ids, max_new_tokens=5,
+                           temperature=0.0)
+    filtered = self.generate(tiny, prompt_ids, max_new_tokens=5,
+                             temperature=0.9, top_k=1)
+    assert jnp.array_equal(greedy, filtered)
+
+  def test_top_k_does_not_disturb_greedy_sampling(self, tiny, prompt_ids):
+    plain = self.generate(tiny, prompt_ids, max_new_tokens=5, temperature=0.0)
+    with_k = self.generate(tiny, prompt_ids, max_new_tokens=5,
+                           temperature=0.0, top_k=3)
+    assert jnp.array_equal(plain, with_k)
+
+  def test_prompt_longer_than_the_context_is_rejected(self, tiny):
+    _, _, config = tiny
+    too_long = jnp.ones((1, config['context_length'] + 1), dtype=jnp.int32)
+    with pytest.raises(ValueError, match="context window"):
+      self.generate(tiny, too_long, max_new_tokens=4, temperature=0.0)
+
+  def test_prompt_exactly_filling_the_context_is_accepted(self, tiny):
+    _, _, config = tiny
+    full = jnp.ones((1, config['context_length']), dtype=jnp.int32)
+    out = self.generate(tiny, full, max_new_tokens=4, temperature=0.0)
+    assert out.shape[1] == config['context_length'] + 4
 
 
 if __name__ == "__main__":

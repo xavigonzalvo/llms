@@ -49,6 +49,22 @@ GPT_CONFIG_124_SHORT_CONTEXT = {
   "qkv_bias": False,
 }
 
+# GPT-2 medium's shape at this repo's 512-token context: 354,225,152 trainable
+# parameters by count_trainable_parameters, which excludes output_proj the same
+# way the 124M figure above does. Allocation is 405,688,320 parameters, so
+# float32 params + gradients + AdamW moments come to ~6.1 GiB before any
+# activations -- it fits on the 24 GB 4090, but not at the micro-batch the 124M
+# model uses. See TRAINING_CONFIGS in generate_trainer_call.py.
+GPT_CONFIG_354M_SHORT_CONTEXT = {
+  "vocab_size": 50257,
+  "context_length": 512,
+  "emb_dim": 1024,
+  "num_heads": 16,
+  "num_layers": 24,
+  "dropout_rate": 0.1,
+  "qkv_bias": False,
+}
+
 GPT_CONFIG_124M = {
   "vocab_size": 50257,
   "context_length": 1024,
@@ -69,6 +85,7 @@ def get_config(name: str, dtype: str = DEFAULT_DTYPE) -> dict:
   configs = {
     "gpt-test": GPT_CONFIG_TEST,
     "gpt-124m-short-context": GPT_CONFIG_124_SHORT_CONTEXT,
+    "gpt-354m-short-context": GPT_CONFIG_354M_SHORT_CONTEXT,
     "gpt-124m": GPT_CONFIG_124M,
   }
   # Make sure emb_dim is divisible by num_heads

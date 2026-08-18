@@ -70,7 +70,7 @@ def load_data(config, gpt_tokenizer) -> tuple:
     # is still in the mixture, as one weighted source among several.
     assert config['mixture_config'] is not None, (
       "--task-name instruction_tuning needs --mixture-config "
-      "(e.g. mixture_config_instructions.json)")
+      "(e.g. mixture_config_instructions_v1.json)")
     print(f"Using SFT mixture config: {config['mixture_config']}")
     train_iter = data_utils_sft.get_sft_dataset(
       config_path=config['mixture_config'],
@@ -316,9 +316,9 @@ def main():
                       help='Path to checkpoint file to load model parameters from (does not resume training state) (default: None)')
   parser.add_argument('--mixture-config', type=str, default=None,
                       help='Path to a mixture config JSON file; required by --task-name train '
-                           '(a pretraining mixture, e.g. mixture_config_large.json) and by '
+                           '(a pretraining mixture, e.g. mixture_config_pretrain_v1.json) and by '
                            '--task-name instruction_tuning (an SFT mixture, e.g. '
-                           'mixture_config_instructions.json) (default: None)')
+                           'mixture_config_instructions_v1.json) (default: None)')
   parser.add_argument('--mixture-seed', type=int, default=42,
                       help='Random seed for mixture sampling (default: 42)')
   parser.add_argument('--val-batches', type=int, default=20,

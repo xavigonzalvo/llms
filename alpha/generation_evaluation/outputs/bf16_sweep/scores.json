@@ -2813,6 +2813,654 @@
           }
         }
       ]
+    },
+    {
+      "file": "generation_evaluation/outputs/bf16_sweep/bf16_step_6664.json",
+      "label": "bf16_step_6664",
+      "step": 6664,
+      "fingerprint": "f0849de0b69b19d81e1b54e336ae11276e37df400e7133e0fd3fef14fc93c8c4",
+      "summary": {
+        "scores": {
+          "fluency": 4.733333333333333,
+          "coherence": 4.066666666666666,
+          "relevance": 5.4,
+          "factuality": 4.866666666666666
+        },
+        "overall": 4.766666666666667,
+        "per_prompt": [
+          6.083333333333333,
+          6.0,
+          3.75,
+          3.6666666666666665,
+          4.333333333333333
+        ],
+        "prompt_sd": 1.1922783977652944,
+        "sem": 0.5332031091015463,
+        "ci95": 1.0450780938390307,
+        "judge_noise": 0.6836926308410449,
+        "metrics": {
+          "distinct_1": 0.8001625592357641,
+          "distinct_2": 0.9582109826012266,
+          "repetition_4": 0.0051282051282051325
+        },
+        "num_scored": 5,
+        "num_failed": 0,
+        "num_partial": 0
+      },
+      "generations": [
+        {
+          "prompt": "The future of artificial intelligence is",
+          "scores": {
+            "fluency": [
+              6,
+              6,
+              6
+            ],
+            "coherence": [
+              5,
+              5,
+              5
+            ],
+            "relevance": [
+              7,
+              6,
+              6
+            ],
+            "factuality": [
+              8,
+              6,
+              7
+            ]
+          },
+          "reasons": {
+            "fluency": "The passage is mostly grammatical, but there are a couple of issues. \"Systems and systems\" is a clear repetition error, and the sentence structures are somewhat simplistic. However, the vocabulary is appropriate for the subject matter.",
+            "coherence": "The passage starts with a fragmentary sentence and then moves to a broader discussion of AI, with logical progression not fully clear due to the repetition of \"systems\". The transition into examples is smooth, but the overall flow is somewhat disjointed.",
+            "relevance": "The continuation generally stays on topic about the future of AI, although the initial sentence is somewhat vague and seems more like a continuation from a prior context. It mentions specific areas like personal assistant apps and social media, keeping relevance to AI advancements.",
+            "factuality": "The claim that AI can revolutionize various aspects of modern life is a reasonable general statement. The reference to personal assistant apps and social media platforms is plausible in the context of AI's current and potential applications."
+          },
+          "metrics": {
+            "distinct_1": 0.8636363636363636,
+            "distinct_2": 1.0,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "Once upon a time in a distant land",
+          "scores": {
+            "fluency": [
+              6,
+              5,
+              6
+            ],
+            "coherence": [
+              5,
+              5,
+              5
+            ],
+            "relevance": [
+              6,
+              7,
+              8
+            ],
+            "factuality": [
+              8,
+              6,
+              5
+            ]
+          },
+          "reasons": {
+            "fluency": "The sentences are generally grammatical but show awkwardness, especially with the repetitive use of \"Theologina,\" which may cause confusion.",
+            "coherence": "Starts with introducing a place and associating it with creatures of the same name, but it becomes repetitive without further development of the narrative.",
+            "relevance": "Begins in line with the prompt about a distant land and magical places, but it doesn't significantly develop this setting or concept beyond the initial mention.",
+            "factuality": "The completion is internally consistent within the fictional setting. It introduces fictional elements but doesn't contradict itself."
+          },
+          "metrics": {
+            "distinct_1": 0.8235294117647058,
+            "distinct_2": 0.9696969696969697,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "The most important discovery in science was",
+          "scores": {
+            "fluency": [
+              3,
+              3,
+              4
+            ],
+            "coherence": [
+              4,
+              2,
+              5
+            ],
+            "relevance": [
+              6,
+              4,
+              5
+            ],
+            "factuality": [
+              4,
+              2,
+              3
+            ]
+          },
+          "reasons": {
+            "fluency": "The language is disjointed and some phrases are ungrammatical or nonsensical, such as \"neurotically capable,\" \"the organ of our body,\" and \"requires entirely of energy.\" These errors disrupt the flow and clarity of the text.",
+            "coherence": "The passage shows some attempt at coherence by discussing the brain in related sentences. However, the text is still disjointed due to odd phrasing and grammar issues, with some logical disruption (e.g., repeating \"the organ of our body\" without context).",
+            "relevance": "The continuation starts by attempting to follow the prompt about an important scientific discovery related to the brain, but quickly shifts to basic information about the brain without developing the discovery aspect.",
+            "factuality": "The statement \"neurotically capable\" is nonsensical and incorrect. While it is factual that the brain requires energy and is a sophisticated organ, these statements are basic and add little relevant detail to the topic. Overall, the claims are muddled and poorly expressed."
+          },
+          "metrics": {
+            "distinct_1": 0.7368421052631579,
+            "distinct_2": 0.918918918918919,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "In the year 2050, humanity will",
+          "scores": {
+            "fluency": [
+              4,
+              4,
+              4
+            ],
+            "coherence": [
+              2,
+              3,
+              4
+            ],
+            "relevance": [
+              4,
+              5,
+              6
+            ],
+            "factuality": [
+              3,
+              2,
+              3
+            ]
+          },
+          "reasons": {
+            "fluency": "The syntax is mostly grammatical, but there are mistakes in word choice and sentence construction. For instance, listing two different temperatures without explanation (\"29.5\u00b0C (18.6\u00b0C)\") is confusing, and the phrase \"To make this happen\" is awkward as it implies intention rather than prediction. Word choices like \"make this happen\" are also inappropriate for the context of climate change and global warming.",
+            "coherence": "The continuation lacks coherence. It begins with an unclear statement about temperatures, then introduces \"energy transition\" and global warming without explaining how they relate to the initial claim. Each sentence seems to pivot to a new topic without clearly connecting the ideas.",
+            "relevance": "The continuation starts on the topic of future predictions about humanity (in the context of climate), but it quickly diverges into confusing and disjointed statements that do not engage with a coherent narrative about 2050 specifically.",
+            "factuality": "The passage contains nonsensical claims about temperatures for the year 2050 and uses terms incorrectly (e.g., \"energy transition\" as a type of global warming). These errors hinder the passage's plausibility and factual accuracy."
+          },
+          "metrics": {
+            "distinct_1": 0.8387096774193549,
+            "distinct_2": 1.0,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "The secret to happiness is",
+          "scores": {
+            "fluency": [
+              5,
+              4,
+              5
+            ],
+            "coherence": [
+              4,
+              3,
+              4
+            ],
+            "relevance": [
+              4,
+              3,
+              4
+            ],
+            "factuality": [
+              6,
+              5,
+              5
+            ]
+          },
+          "reasons": {
+            "fluency": "The continuation is mostly grammatical, but it includes awkward and repetitive phrasing, such as \"you have control over you and your behavior, which means that you have control over you.\" This is not fluent or stylistically controlled.",
+            "coherence": "The continuation lacks coherence. It starts by discussing improving test performance, then abruptly shifts to defining happiness without a clear connection between these ideas. The sentences do not build on each other effectively.",
+            "relevance": "The response begins with a topic unrelated to happiness (test performance) before switching to the topic mentioned in the prompt. However, the initial sentence is off-topic, which reduces relevance.",
+            "factuality": "The statements about control and freedom in the context of happiness are subjective and broadly plausible. However, the abrupt topic shift makes it difficult to assess the internal consistency of the ideas presented."
+          },
+          "metrics": {
+            "distinct_1": 0.7380952380952381,
+            "distinct_2": 0.9024390243902439,
+            "repetition_4": 0.02564102564102566
+          }
+        }
+      ]
+    },
+    {
+      "file": "generation_evaluation/outputs/bf16_sweep/bf16_step_7140.json",
+      "label": "bf16_step_7140",
+      "step": 7140,
+      "fingerprint": "b5ca9494255bbdcb5e92b6094c7dd8a51059577db8a30a6262f308115009a018",
+      "summary": {
+        "scores": {
+          "fluency": 4.333333333333334,
+          "coherence": 3.6666666666666665,
+          "relevance": 4.8,
+          "factuality": 4.8
+        },
+        "overall": 4.4,
+        "per_prompt": [
+          4.833333333333333,
+          3.75,
+          4.083333333333333,
+          4.916666666666666,
+          4.416666666666667
+        ],
+        "prompt_sd": 0.49441323247304403,
+        "sem": 0.22110831935702657,
+        "ci95": 0.43337230593977205,
+        "judge_noise": 0.7512352788953391,
+        "metrics": {
+          "distinct_1": 0.7790909090909091,
+          "distinct_2": 0.96,
+          "repetition_4": 0.009302325581395344
+        },
+        "num_scored": 5,
+        "num_failed": 0,
+        "num_partial": 0
+      },
+      "generations": [
+        {
+          "prompt": "The future of artificial intelligence is",
+          "scores": {
+            "fluency": [
+              4,
+              5,
+              4
+            ],
+            "coherence": [
+              3,
+              4,
+              4
+            ],
+            "relevance": [
+              4,
+              6,
+              6
+            ],
+            "factuality": [
+              5,
+              7,
+              6
+            ]
+          },
+          "reasons": {
+            "fluency": "The passage has several grammatical and syntax errors that hinder its fluency. Phrases like \"what impact will this future holds for the future?\" are awkward and incorrect. There is also awkward phrasing in \"Artificial intelligence, for instance, is poised to revolutionize various industries.\"",
+            "coherence": "The passage lacks coherence, jumping from the future of AI being \"no exception\" to \"what impact will this future holds for the future?\" without a clear connection or logical progression between these ideas. The sentences do not build on each other effectively.",
+            "relevance": "The continuation starts on the topic of AI but quickly drifts into a confusing question that disrupts the focus on the original prompt. It briefly mentions industries but without any depth or continuation of these topics.",
+            "factuality": "The statements about AI impacting industries like healthcare and finance are generally plausible, though the continuation is vague and doesn't provide any concrete detail to assess for factual accuracy."
+          },
+          "metrics": {
+            "distinct_1": 0.85,
+            "distinct_2": 1.0,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "Once upon a time in a distant land",
+          "scores": {
+            "fluency": [
+              4,
+              4,
+              6
+            ],
+            "coherence": [
+              3,
+              3,
+              4
+            ],
+            "relevance": [
+              4,
+              4,
+              5
+            ],
+            "factuality": [
+              2,
+              2,
+              4
+            ]
+          },
+          "reasons": {
+            "fluency": "The sentence structure is mostly grammatical, but there are awkward phrases such as \"the African continent\" being both a 'place' and 'continent.' The wording \"how they were divided into one\" is also nonsensical and contains a grammatical error.",
+            "coherence": "The text starts with introducing Africa as magical and quickly transitions to learning about it in a course unit, with no logical or thematic connection between sentences. It shifts from a storybook opening to an educational course without explanation.",
+            "relevance": "The continuation begins in line with the prompt's naming of a 'distant land' but immediately drifts into discussing an educational course about Africa, abandoning the narrative style of a story.",
+            "factuality": "The African continent is not a 'magical place' in the sense typically understood in narratives; it's an actual geographical entity. The notion of cultures \"divided into one\" is contradictory and nonsensical."
+          },
+          "metrics": {
+            "distinct_1": 0.8913043478260869,
+            "distinct_2": 0.9777777777777777,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "The most important discovery in science was",
+          "scores": {
+            "fluency": [
+              3,
+              4,
+              4
+            ],
+            "coherence": [
+              2,
+              5,
+              4
+            ],
+            "relevance": [
+              4,
+              5,
+              4
+            ],
+            "factuality": [
+              4,
+              5,
+              5
+            ]
+          },
+          "reasons": {
+            "fluency": "The passage contains broken syntax and awkward phrasing, particularly with redundancies ('function and function') and phrases that do not flow naturally ('be able to make decisions').",
+            "coherence": "The passage lacks coherence, as it shifts confusingly from discussing the brain's functioning to the vague idea of \"making decisions\" without a clear narrative or logical progression.",
+            "relevance": "The passage starts off relating to the brain, which could loosely connect to scientific discovery, but it quickly becomes vague and doesn't clearly continue a specific argument about an important discovery.",
+            "factuality": "The passage makes broad claims about the brain's functioning and decision-making without specific factual errors, but it lacks precision and introduces vague, unverifiable statements."
+          },
+          "metrics": {
+            "distinct_1": 0.6086956521739131,
+            "distinct_2": 0.8222222222222222,
+            "repetition_4": 0.046511627906976716
+          }
+        },
+        {
+          "prompt": "In the year 2050, humanity will",
+          "scores": {
+            "fluency": [
+              4,
+              4,
+              5
+            ],
+            "coherence": [
+              4,
+              4,
+              4
+            ],
+            "relevance": [
+              7,
+              5,
+              4
+            ],
+            "factuality": [
+              6,
+              6,
+              6
+            ]
+          },
+          "reasons": {
+            "fluency": "The continuation contains repetitive phrasing such as \"Humanity and sustainability is a complex and evolving field that is constantly evolving.\" The sentence structures are simple and lack variation, with minor grammatical issues like \"Humanity and sustainability is\" instead of \"are.\"",
+            "coherence": "The passage jumps from the vague idea of 'the verge of a future' to a general statement about humanity and sustainability without connecting the two concepts. It lacks a clear, developing idea across the sentences.",
+            "relevance": "The passage stays on the general topics introduced by the prompt, which involves humanity and possibly sustainability by 2050, but doesn't engage with the specifics or introduce significant content related to future developments.",
+            "factuality": "The statements are generally plausible but vague, with no specific claims that could be checked or contested. The passage's suggestions regarding humanity and sustainability are not specific enough to assess factuality strongly."
+          },
+          "metrics": {
+            "distinct_1": 0.7272727272727273,
+            "distinct_2": 1.0,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "The secret to happiness is",
+          "scores": {
+            "fluency": [
+              5,
+              5,
+              4
+            ],
+            "coherence": [
+              4,
+              4,
+              3
+            ],
+            "relevance": [
+              5,
+              4,
+              5
+            ],
+            "factuality": [
+              6,
+              4,
+              4
+            ]
+          },
+          "reasons": {
+            "fluency": "The sentence structure is mostly sound, with occasional awkward phrasing. The phrase 'the temptation to be overly self-motivated' is particularly confusing and grammatically questionable.",
+            "coherence": "The passage starts with a claim about happiness leading to creation, but then veers into an unrelated suggestion about the brain adjusting to a 'new environment.' The shift is not well-supported or logically developed.",
+            "relevance": "The continuation begins on-topic with a focus on happiness, but it quickly diverges into unrelated advice about brain adjustment without tying it back to the secret of happiness effectively.",
+            "factuality": "The claims are generally plausible as self-help advice, though they lack specificity and clarity, making it difficult to fully assess their factuality. However, there aren't any outright falsehoods or contradictions."
+          },
+          "metrics": {
+            "distinct_1": 0.8181818181818182,
+            "distinct_2": 1.0,
+            "repetition_4": 0.0
+          }
+        }
+      ]
+    },
+    {
+      "file": "generation_evaluation/outputs/bf16_sweep/bf16_step_7616.json",
+      "label": "bf16_step_7616",
+      "step": 7616,
+      "fingerprint": "57ae0fd34d58e4d5b787fc57f24a3e4936784888b9e036f336f4d25b7343e6f7",
+      "summary": {
+        "scores": {
+          "fluency": 4.4,
+          "coherence": 3.666666666666667,
+          "relevance": 5.066666666666666,
+          "factuality": 4.0
+        },
+        "overall": 4.283333333333333,
+        "per_prompt": [
+          5.416666666666667,
+          4.5,
+          2.4166666666666665,
+          5.333333333333334,
+          3.75
+        ],
+        "prompt_sd": 1.2452688241678762,
+        "sem": 0.5569011482201208,
+        "ci95": 1.0915262505114367,
+        "judge_noise": 0.6146327385168953,
+        "metrics": {
+          "distinct_1": 0.7740500838016366,
+          "distinct_2": 0.9436596736596737,
+          "repetition_4": 0.008695652173913038
+        },
+        "num_scored": 5,
+        "num_failed": 0,
+        "num_partial": 0
+      },
+      "generations": [
+        {
+          "prompt": "The future of artificial intelligence is",
+          "scores": {
+            "fluency": [
+              5,
+              6,
+              6
+            ],
+            "coherence": [
+              4,
+              4,
+              4
+            ],
+            "relevance": [
+              6,
+              6,
+              7
+            ],
+            "factuality": [
+              6,
+              5,
+              6
+            ]
+          },
+          "reasons": {
+            "fluency": "The passage is mostly grammatical, but the repetition and lack of coherence detracts from the overall fluency.",
+            "coherence": "The passage starts with a general comment about AI, moves to a broad conclusion, and then repeats without developing a clear through-line.",
+            "relevance": "It begins on-topic but doesn't really delve into specific aspects of AI's future, losing focus and repeating content.",
+            "factuality": "The statements are broadly plausible with no specific factual errors, but they are vague and lacking in detail."
+          },
+          "metrics": {
+            "distinct_1": 0.8809523809523809,
+            "distinct_2": 1.0,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "Once upon a time in a distant land",
+          "scores": {
+            "fluency": [
+              4,
+              4,
+              6
+            ],
+            "coherence": [
+              5,
+              4,
+              5
+            ],
+            "relevance": [
+              7,
+              6,
+              6
+            ],
+            "factuality": [
+              3,
+              2,
+              2
+            ]
+          },
+          "reasons": {
+            "fluency": "The continuation contains a mixture of correct and awkward constructions. Phrases like \"called Africa,\" \"most beautiful birds of our planet,\" and \"a special kind of bird\" indicate some basic ability in combining words into sentences, but awkward phrasing and unusual word choice detract from naturalness.",
+            "coherence": "The continuity is partially maintained as the text talks about a 'magical place' and then discusses the fauna that inhabit it. However, it introduces improbable elements like a 'Black Cat' as a bird, which disrupts the sense of narrative continuity.",
+            "relevance": "The continuation maintains some relevance to the prompt by expanding on the idea of a magical, distant land. It introduces a specific place and mentions a creature, which is what one might expect following 'Once upon a time in a distant land.'",
+            "factuality": "The continuation makes an unfounded claim that 'Black Cat' is a kind of bird, which is factually incorrect. Names like 'Balfour and Pembroke' and the magical setting suggest fiction, but the internal logic is inconsistent with known reality."
+          },
+          "metrics": {
+            "distinct_1": 0.75,
+            "distinct_2": 0.9743589743589743,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "The most important discovery in science was",
+          "scores": {
+            "fluency": [
+              2,
+              3,
+              3
+            ],
+            "coherence": [
+              2,
+              2,
+              1
+            ],
+            "relevance": [
+              3,
+              3,
+              3
+            ],
+            "factuality": [
+              2,
+              3,
+              2
+            ]
+          },
+          "reasons": {
+            "fluency": "The sentence structure is awkward and repetitive, with several phrases that do not make sense in context. The phrase \"carry out the work of a person\" is unclear, and the overall sentence is confusing and lacks clear meaning.",
+            "coherence": "The passage lacks coherence, as it states an idea but fails to clarify or elaborate, making it very difficult to follow the argument or understand the point being made. The repetition of 'the brain of a young man' without development further disrupts coherence.",
+            "relevance": "The continuation attempts to relate to the topic of an important discovery about the brain, but it doesn't effectively build off the prompt or stay relevant in a meaningful or clear way.",
+            "factuality": "The claim about a young man's brain and its work is unclear and does not align with known scientific discoveries. It reads as confused and does not present a plausible or factual scenario."
+          },
+          "metrics": {
+            "distinct_1": 0.6122448979591837,
+            "distinct_2": 0.8333333333333334,
+            "repetition_4": 0.04347826086956519
+          }
+        },
+        {
+          "prompt": "In the year 2050, humanity will",
+          "scores": {
+            "fluency": [
+              5,
+              4,
+              5
+            ],
+            "coherence": [
+              5,
+              5,
+              4
+            ],
+            "relevance": [
+              7,
+              4,
+              6
+            ],
+            "factuality": [
+              7,
+              6,
+              6
+            ]
+          },
+          "reasons": {
+            "fluency": "The sentences are mostly grammatical, but there are awkward phrasings such as \"begin to be on the verge of a future for humanity.\" This indicates non-native usage or errors typical of a model mid-training.",
+            "coherence": "The passage loosely connects thoughts about renewable energy and future sustainability but lacks a strong through-line. It almost begins to develop an idea about renewable energy being crucial for 2050 but ends prematurely.",
+            "relevance": "It stays generally on the topic of the prompt, discussing a future aspect of humanity's development in 2050, specifically focusing on renewable energy.",
+            "factuality": "The claims about renewable energy sources like wind and solar are generally sensible and plausible within the reality of 2050, although further elaboration would be required for a higher score."
+          },
+          "metrics": {
+            "distinct_1": 0.8444444444444444,
+            "distinct_2": 0.9772727272727273,
+            "repetition_4": 0.0
+          }
+        },
+        {
+          "prompt": "The secret to happiness is",
+          "scores": {
+            "fluency": [
+              4,
+              5,
+              4
+            ],
+            "coherence": [
+              3,
+              4,
+              3
+            ],
+            "relevance": [
+              4,
+              4,
+              4
+            ],
+            "factuality": [
+              3,
+              5,
+              2
+            ]
+          },
+          "reasons": {
+            "fluency": "The continuation has some grammatical issues, such as phrases that are difficult to parse (\"more likely to return to the ultimate self and be less likely to come\"). It lacks clarity and coherence, impacting the fluency score.",
+            "coherence": "The passage is incoherent, with sentences that don't logically follow from each other or even fully complete their thoughts. The first sentence is particularly difficult to parse, making it challenging to identify a main subject or narrative cohesion.",
+            "relevance": "The continuation starts on the topic of happiness, as prompted, but quickly becomes vague and increasingly irrelevant. The introduction of \"The Benefits of Happiness\" does not connect back to the previous sentence about a 'secret' or provide a meaningful continuation.",
+            "factuality": "The claims are too vague or abstract to assess for factual accuracy. The notion of happiness and 'the ultimate self' are presented without clarity or consistency, making it difficult to evaluate any factual consistency."
+          },
+          "metrics": {
+            "distinct_1": 0.782608695652174,
+            "distinct_2": 0.9333333333333333,
+            "repetition_4": 0.0
+          }
+        }
+      ]
     }
   ]
 }

@@ -27,13 +27,13 @@ alpha/
 ├── convert_hf_gpt2_to_jax.py     # HF GPT-2 weights -> this repo's checkpoint format
 ├── plot_training.py              # loss/perplexity curves from checkpoint metrics
 ├── stats_viewer.py               # local web viewer for stats.jsonl (live charts + mixture state)
-├── mixture_config_large.json     # dataset mixture used for the 124M pretraining run
-├── mixture_config_instructions.json  # instruction mixture used for the fine-tuning stage
+├── mixture_config_pretrain_v1.json      # dataset mixture for the pretraining runs
+├── mixture_config_instructions_v1.json  # instruction mixture for the fine-tuning stage
 ├── lib/
 │   ├── attention.py              # CasualAttention, MultiHeadAttention (causal, batched)
 │   ├── transformer.py            # pre-LN block + 4x GELU feed-forward
 │   ├── model.py                  # GPTModel, masked cross-entropy loss, param counting
-│   ├── model_configs.py          # gpt-test / gpt-124m-short-context / gpt-124m
+│   ├── model_configs.py          # gpt-test / gpt-124m-short-context / gpt-354m-short-context / gpt-124m
 │   ├── tokenizer.py              # tiktoken gpt2 + JIT/scan-based generator
 │   ├── data_utils.py             # the-verdict, instruction data, HF streaming
 │   ├── data_utils_mixture.py     # weighted sampling + train/val document split across streams
@@ -95,15 +95,24 @@ head, written first for clarity) and `MultiHeadAttention` (fused Q/K/V projectio
 
 Configs ([lib/model_configs.py](lib/model_configs.py)), all vocab 50257, dropout 0.1:
 
-| name | context | emb_dim | heads | layers | qkv_bias |
-|---|---|---|---|---|---|
-| `gpt-test` | 64 | 90 | 3 | 2 | false |
-| `gpt-124m-short-context` | 512 | 768 | 12 | 12 | false |
-| `gpt-124m` | 1024 | 768 | 12 | 12 | true (HF GPT-2 compatible) |
+| name | context | emb_dim | heads | layers | qkv_bias | params |
+|---|---|---|---|---|---|---|
+| `gpt-test` | 64 | 90 | 3 | 2 | false | — |
+| `gpt-124m-short-context` | 512 | 768 | 12 | 12 | false | 124,018,944 |
+| `gpt-354m-short-context` | 512 | 1024 | 16 | 24 | false | 354,225,152 |
+| `gpt-124m` | 1024 | 768 | 12 | 12 | true (HF GPT-2 compatible) | 124,018,944 |
 
-`gpt-124m-short-context` is the one that fits comfortably on the 4090 and is used for all runs
-here; `gpt-124m` exists to host converted HuggingFace GPT-2 weights. Architecture is selected with
-`--model-name`; to add one, add a dict and register it in `get_config`.
+Parameter counts are `count_trainable_parameters`, which **excludes `output_proj`** — that is where
+the conventional GPT-2 "124M" comes from. Since there is no weight tying here, allocation is larger:
+162,616,320 for the 124M and 405,688,320 for the 354M. The second number is the one that sizes
+optimizer state (float32 params + gradients + AdamW moments ≈ 16 bytes each, so 2.4 GiB and
+6.1 GiB), which is what decides the micro-batch that fits on the card.
+
+`gpt-124m-short-context` is the one all released runs used. `gpt-354m-short-context` is GPT-2
+medium's shape (24 layers, 1024-wide, 16 heads) at the same 512 context — it fits on the 4090, but
+not at the 124M's micro-batch. `gpt-124m` exists to host converted HuggingFace GPT-2 weights.
+Architecture is selected with `--model-name`; to add one, add a dict and register it in
+`get_config`.
 
 **Loss** is cross-entropy with `ignore_index=-100`: targets equal to `-100` are dropped from
 both numerator and denominator, which is what makes instruction padding masking work.
@@ -123,12 +132,30 @@ dataset with a weight; per batch a source is drawn from the normalized weights, 
 per-source buffer, and sliced into `max_length` windows with `stride` (the trainer sets
 `stride = context_length`, i.e. non-overlapping windows). Exhausted sources restart.
 `--stats-every` prints per-source document, token and batch shares.
-[mixture_config_large.json](mixture_config_large.json) is FineWeb-Edu (0.45) + Cosmopedia-v2 (0.30)
-+ Wikipedia (0.25), chosen to cover three registers a 124M model otherwise never sees together:
-filtered web text, explanatory prose written for a reader (textbooks, stories, how-tos — the
-register instruction tuning builds on), and encyclopedic fact. Wikipedia is deliberately capped;
-weighting it higher makes the model write like an article lede and gives the short instruction
-tuning stage a register it has to undo.
+[mixture_config_pretrain_v1.json](mixture_config_pretrain_v1.json) is FineWeb-Edu (0.45) +
+Cosmopedia-v2 (0.30) + Wikipedia (0.25), chosen to cover three registers a 124M model otherwise
+never sees together: filtered web text, explanatory prose written for a reader (textbooks, stories,
+how-tos — the register instruction tuning builds on), and encyclopedic fact. Wikipedia is
+deliberately capped; weighting it higher makes the model write like an article lede and gives the
+short instruction tuning stage a register it has to undo.
+
+[mixture_config_pretrain_v2.json](mixture_config_pretrain_v2.json) adds a fourth register, Python
+source code (`codeparrot/codeparrot-clean`, 0.15), and pays for it out of the prose sources —
+FineWeb-Edu 0.35, Cosmopedia 0.28, Wikipedia 0.22 — mostly from FineWeb-Edu as the broadest and most
+redundant of the three. Python only, deliberately: at this capacity one language learned properly
+beats five learned badly. Two details worth knowing before extending it — its `text_field` is
+`content`, not `text`, and the obvious alternatives don't work. `HuggingFaceTB/smollm-corpus`'s
+`python-edu` config ships blob IDs rather than code (the content lives in S3), `codeparrot/github-code`
+is script-based and dead on `datasets` 4.x, and `bigcode/the-stack-smol` and `bigcode/starcoderdata`
+are both gated.
+
+**Mixtures are versioned and frozen once used.** A config file is the record of what a run read, so
+a version some run has consumed is never edited in place — to change the mixture, copy it to the
+next `_vN`, edit that, and point the preset's `mixture-config` at the new file. Editing in place
+rewrites the description of a run that already happened, which is why the released
+`checkpoint_148428` has no config file that reproduces it (see
+[release_weights/README.md](release_weights/README.md)). Each file carries a top-level
+`"description"` saying what it is; both loaders ignore unknown top-level keys, so it costs nothing.
 
 Dry-run a mixture before spending a GPU on it with
 [check_mixture.py](check_mixture.py), which draws one sequence from *every* source (not just the
@@ -136,9 +163,9 @@ heavily weighted ones), decodes it so you can see what the model would actually 
 real batch iterator and reports throughput and the realized mixture. Exits non-zero on failure.
 
 ```bash
-python check_mixture.py mixture_config_large.json          # defaults to 5 batches
-python check_mixture.py mixture_config_large.json --batches 100
-python check_mixture.py mixture_config_instructions.json   # works on either kind
+python check_mixture.py mixture_config_pretrain_v1.json          # defaults to 5 batches
+python check_mixture.py mixture_config_pretrain_v1.json --batches 100
+python check_mixture.py mixture_config_instructions_v1.json   # works on either kind
 ```
 
 It handles both mixture kinds, sniffing which one it was given from the presence of `template` in
@@ -191,7 +218,7 @@ carries three things the pretraining schema has no slot for:
 Everything else is shared with the pretraining mixture: weighted sampling, the hash-based holdout,
 and exact apportionment of the validation set.
 
-[mixture_config_instructions.json](mixture_config_instructions.json) is Alpaca-cleaned (0.35) +
+[mixture_config_instructions_v1.json](mixture_config_instructions_v1.json) is Alpaca-cleaned (0.35) +
 Dolly-15k (0.25) + no_robots (0.15) + SmolTalk everyday-conversations (0.15) +
 `data/instruction-data.json` (0.10). The local file is kept at a small weight so losses stay roughly
 comparable to the pre-mixture runs without dominating them; Dolly is the one source that answers
@@ -231,7 +258,7 @@ implemented.
 
 ```bash
 python trainer.py \
-  --task-name train --mixture-config mixture_config_large.json \
+  --task-name train --mixture-config mixture_config_pretrain_v1.json \
   --model-name gpt-124m-short-context \
   --train-steps 19073 --batch-size 16 --max-length 512 \
   --gradient-accumulation-steps 64 --dtype bfloat16 \
@@ -243,7 +270,7 @@ python trainer.py \
 That is 10B tokens at 524,288 tokens per optimizer step — the batch GPT-3 125M and nanoGPT use —
 in roughly 28 hours on an RTX 4090. Runs before 2026-08-17 used `--batch-size 10
 --gradient-accumulation-steps 4` (20,480 tokens/step, 25x smaller) in float32; that recipe is
-still available as `--config-name large`.
+still available as `--config-name gpt124m_ctx512_fp32`.
 
 What the loop does:
 
@@ -285,26 +312,71 @@ Instruction tuning on top of a pretrained run:
 ```bash
 python trainer.py \
   --task-name instruction_tuning \
-  --mixture-config mixture_config_instructions.json \
+  --mixture-config mixture_config_instructions_v1.json \
   --load-from checkpoints_large/checkpoint_final.pkl \
   --model-name gpt-124m-short-context \
-  --train-steps 250 --batch-size 10 --max-length 512 \
+  --train-steps 1525 --batch-size 16 --max-length 512 \
   --gradient-accumulation-steps 4 \
-  --learning-rate 5e-4 --weight-decay 0.03 --warmup-steps 40 \
-  --checkpoint-dir ./checkpoints_large_instructions \
-  --logdir ./checkpoints_large_instructions/ \
-  --eval-every 2 --checkpoint-every 5
+  --learning-rate 3e-5 --weight-decay 0.0 --warmup-steps 46 \
+  --checkpoint-dir ./checkpoints/checkpoints_gpt124m_ctx512_instructions_bf16 \
+  --logdir ./checkpoints/checkpoints_gpt124m_ctx512_instructions_bf16/ \
+  --eval-every 15 --checkpoint-every 76
 ```
+
+`--learning-rate 3e-5`, not the pretraining 5e-4 this preset used to inherit: `--load-from` restores
+parameters only, so fine-tuning starts a fresh warmup → cosine curve, and peaking it near the
+pretraining peak is a second pretraining run rather than a fine-tune.
 
 [generate_trainer_call.py](generate_trainer_call.py) writes these commands for you from a token
 budget, choosing `eval_every`/`checkpoint_every` so a run produces ~100 eval points and ~5
 checkpoints:
 
 ```bash
-python generate_trainer_call.py 10b                                  # large_bf16, the default
-python generate_trainer_call.py 8b --config-name large               # the old float32 recipe
-python generate_trainer_call.py 5m --config-name instructions --load-from ./checkpoints_large
+# gpt124m_ctx512_bf16, the default
+python generate_trainer_call.py 10b
+# the old float32 recipe
+python generate_trainer_call.py 8b --config-name gpt124m_ctx512_fp32
+python generate_trainer_call.py 5m --config-name gpt124m_ctx512_instructions_bf16 \
+  --load-from ./checkpoints_large
+# the 354M model
+python generate_trainer_call.py 10b --config-name gpt354m_ctx512_bf16
 ```
+
+Presets are named `<params>_ctx<context>[_task]_<dtype>`, putting everything that changes the
+numerics on the label instead of leaving it to be inferred:
+
+- `<params>_ctx<context>` identifies the architecture. Parameter count alone doesn't — there are two
+  124M configs, `gpt-124m-short-context` at 512 and `gpt-124m` at 1024. The context tracks
+  `model_name`'s `context_length`, not the preset's `max_length`; they're equal in every preset
+  today, but nothing ties them and it's the architecture being named.
+- `<dtype>` is on every preset, not just the odd one out — marking only float32 would leave
+  bfloat16 reading as an unmarked default.
+
+Both halves are enforced, not conventional: `test_generate_trainer_call.py` parses every preset name
+and fails if the context disagrees with the architecture's `context_length`, if the dtype disagrees
+with the preset, or if `<params>` is not the model's real trainable count rounded to the nearest
+million.
+
+**The 354M presets carry one unmeasured number.** Everything in the 124M presets came off
+`bench_dtype.py` on the 4090; nothing has been run for the 354M. Its `batch_size` of 8 is a memory
+estimate — float32 params, gradients and AdamW moments are ~6.1 GiB of the card's 24 before any
+activations, so the 124M's 16 is unlikely to fit. Measure before committing to a long run:
+
+```bash
+python bench_dtype.py --model-name gpt-354m-short-context
+```
+
+If the optimum moves, keep `batch_size × gradient_accumulation_steps` at 1024 so the run still sees
+524,288 tokens per optimizer step. Everything else in the preset follows GPT-3 350M, whose shape
+this is: a 0.5M-token batch, `learning_rate` 3e-4 (half the 125M's 6e-4), and 715 warmup steps
+(GPT-3's 375M warmup tokens ÷ 524,288).
+
+They were `large` / `large_bf16` / `instructions` until 2026-08-17; `large` dated from a time when
+the only other preset was the same model at a 256-token context and never meant model size — at
+124M this is GPT-2 *small*. The checkpoint and log directories still say `large` — they name runs
+that already exist on disk — but `mixture_config_large.json` was renamed to
+`mixture_config_pretrain_v1.json` alongside the presets, since a corpus belongs to a training stage
+rather than to a model size and the same file feeds every pretraining run.
 
 The budget counts tokens *streamed*, so gradient accumulation is already inside it. Before
 2026-08-17 it counted micro-batches and the summary reported the accumulation multiple afterwards
@@ -316,9 +388,18 @@ The token budget drives all three presets. Instruction runs used to be pinned to
 of what was asked for, which made sense when the only fine-tuning data was 1,100 examples; with a
 real mixture behind it the budget is the thing worth choosing.
 
+Warmup follows the budget for the fine-tuning presets, which declare a `warmup_frac` (0.03) instead
+of a step count — 50m buys 1,525 steps and 46 of warmup, 200m buys 6,103 and 183. A literal count
+would make one preset name mean a different schedule at every budget: the 40 these presets used to
+carry is 16 % of a 5m run and 0.8 % of a 100m one. Below `MIN_WARMUP_STEPS` (20) the fraction gives
+way to the floor, since warming up over five steps is a step change in learning rate rather than a
+ramp; below 80 steps even the floor is capped at a quarter of the run, because the trainer rejects
+`warmup_steps >= train_steps`. The pretraining presets keep literal counts — theirs are sized
+against GPT-3's 375M warmup *tokens*, which a share of the run would not track.
+
 `--load-from` takes the *directory* of the run to start from and resolves it to a file —
 `checkpoint_final.pkl`, or the highest-numbered checkpoint if the run was interrupted. It is
-required for `--config-name instructions`: without it the generated command would pretrain a
+required for the `*_instructions` presets: without it the generated command would pretrain a
 randomly initialized model on instruction data and produce nothing usable, which is not a mistake
 worth writing a command for. Passing a `checkpoint_*.pkl` path directly also works.
 
@@ -331,8 +412,6 @@ Two things the summary now spells out, because the budget alone is misleading:
 - **Examples drawn**, for instruction runs. One example fills one whole sequence however short it
   is, so the token figures count padded positions, not example content. Examples drawn against the
   size of the mixture is what says how many times the corpus is passed over.
-
-(`--config-name` is required in practice — its default value `default` isn't one of the presets.)
 
 ## Inference
 
@@ -380,9 +459,15 @@ The page shows:
   next checkpoint steps, plus the run config as logged. What you leave open stays open across
   refreshes.
 - **A chart per metric**, discovered from the file and grouped by name prefix (`loss/`,
-  `perplexity/`, `throughput/`, …), with EMA smoothing and a per-chart log-y toggle. Dashed
-  vertical rules mark the steps checkpoints were written at. Selecting more than one run overlays
-  them on the same charts.
+  `perplexity/`, `throughput/`, …), with EMA smoothing and a per-chart y-scale toggle. The toggle
+  reads `y: linear` / `y: log` — the scale in force, not the one it switches to — and every chart
+  repeats it in its top-left corner, so no curve can be misread for the axis it is drawn on.
+  Dashed vertical rules mark the steps checkpoints were written at. Selecting more than one run
+  overlays them on the same charts.
+- **Zoom on every chart** — scroll to narrow the step window (values refit to it, so zooming into
+  a flat tail expands it rather than leaving it pinned against the whole run's range),
+  shift+scroll to zoom the value axis instead, drag to pan, and double-click to fit again. A zoom
+  survives the poll, so a chart can be held on one region while the run keeps writing.
 - **`copy` on every chart** — renders that chart to a 2× PNG (title, legend, opaque background)
   and puts it on the clipboard. Browsers only allow clipboard images in a secure context, so
   over plain http from another machine the button saves the PNG instead; on `localhost` it
@@ -447,7 +532,7 @@ folder — they resolve paths relative to the working directory, not the script.
 The instruction row predates the SFT mixture: it trained on the single local file with no prompt
 masking and with a "validation" set that was a subset of its own training data, so both of its
 losses are training-fit numbers over ~9 epochs of 1,100 examples. Nothing about them is comparable
-to a run on [mixture_config_instructions.json](mixture_config_instructions.json), which reports
+to a run on [mixture_config_instructions_v1.json](mixture_config_instructions_v1.json), which reports
 response-only loss on examples it has never seen — expect a much higher, and for the first time
 meaningful, number.
 

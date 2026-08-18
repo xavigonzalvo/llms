@@ -19,7 +19,7 @@ things the pretraining schema has no slot for:
 Everything else -- weighted sampling, the hash-based holdout, exact
 apportionment of the validation set -- is shared with the pretraining mixture.
 
-The wire format is a JSON file; see mixture_config_instructions.json.
+The wire format is a JSON file; see mixture_config_instructions_v1.json.
 """
 
 import json

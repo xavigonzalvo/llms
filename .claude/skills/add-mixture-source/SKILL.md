@@ -17,7 +17,7 @@ Work in `alpha/`. Use `./venv/bin/python` — the venv has `datasets` and JAX.
 There are two, they are not interchangeable, and the same dataset almost never
 belongs in both.
 
-| | `mixture_config_large.json` | `mixture_config_instructions.json` |
+| | `mixture_config_pretrain_v1.json` | `mixture_config_instructions_v1.json` |
 |---|---|---|
 | Stage | pretraining (`--task-name train`) | fine-tuning (`--task-name instruction_tuning`) |
 | Loader | `lib/data_utils_mixture.py` | `lib/data_utils_sft.py` |
@@ -31,6 +31,24 @@ give-away is the dataset's shape: a single `text` column means pretraining, an
 instruction/response pair or a `messages` list means SFT.
 
 Sections 1–5 below are the pretraining config. Section 6 is the SFT one.
+
+## Then: edit in place, or fork to the next version?
+
+Mixture configs are versioned (`_v1`, `_v2`, …) and a version that a run has
+already consumed is **frozen**. Editing one in place rewrites the description
+of a run that already happened — which is exactly how the released
+`checkpoint_148428` ended up with a config file that no longer reproduces it.
+
+- **A version no run has used yet** — edit it in place.
+- **A version some run has used** — copy it to the next `_vN`, edit the copy,
+  and point the preset in `alpha/generate_trainer_call.py` at the new file.
+  Give the new file a top-level `"description"` saying what it changes and why;
+  that field is free text and both loaders ignore it.
+
+To find out which applies, check whether a checkpoint directory or
+`alpha/release_weights/README.md` records a run against the current version. If
+in doubt, fork — a spare version file costs nothing and a rewritten one costs a
+reproduction.
 
 ## 1. Say what register is missing before picking a dataset
 
@@ -106,7 +124,7 @@ the file honest. Re-check the sum after every edit.
 ## 4. Verify with check_mixture.py
 
 ```bash
-./venv/bin/python check_mixture.py mixture_config_large.json
+./venv/bin/python check_mixture.py mixture_config_pretrain_v1.json
 ```
 
 It validates every config name against the hub, draws one sequence from **each**
@@ -126,13 +144,17 @@ not an error. `--batches 100+` to watch it converge.
 ## 5. Update the records
 
 - `alpha/README.md` — the mixture paragraph names the sources and weights.
-- `alpha/release_weights/README.md` — if a released checkpoint was trained on
-  the pre-edit config, that file's command no longer reproduces it. Record the
-  old mixture inline there, with explicit config names.
+- `alpha/generate_trainer_call.py` — if you forked to a new version, the
+  preset's `mixture-config` has to point at it, or the new file is never read.
+- `alpha/release_weights/README.md` — only when a version was edited in place
+  rather than forked: a released checkpoint trained on the pre-edit config is
+  no longer reproducible from that file, so record the old mixture inline
+  there, with explicit config names. Forking makes this step unnecessary,
+  which is the point of forking.
 
 ## 6. The instruction-tuning config
 
-`mixture_config_instructions.json` mixes examples, not tokens. Same weighted
+`mixture_config_instructions_v1.json` mixes examples, not tokens. Same weighted
 sampling, same hash holdout, same "weights must sum to 1.0" rule — but a source
 declares a **template** and a **field map** instead of a `text_field`, because
 SFT corpora disagree on both the shape of an example and the names of its
@@ -191,7 +213,7 @@ them — check the `Dropped:` line in the stats output after verifying.
 Verify the same way, with the same tool:
 
 ```bash
-./venv/bin/python check_mixture.py mixture_config_instructions.json
+./venv/bin/python check_mixture.py mixture_config_instructions_v1.json
 ```
 
 It sniffs which config kind it was given. For the SFT one it additionally

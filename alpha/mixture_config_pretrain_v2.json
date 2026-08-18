@@ -1,0 +1,40 @@
+{
+  "description": "v1 plus Python source code (0.15), so code is a capability rather than whatever leaked in through web text. The 0.15 comes out of the three prose sources: fineweb_edu 0.45 -> 0.35, cosmopedia 0.30 -> 0.28, wikipedia 0.25 -> 0.22, taken mostly from fineweb_edu as the broadest and most redundant of the three. Frozen -- to change the mixture, copy this to _v3 and edit that, so a checkpoint's config file still describes the run that produced it.",
+  "sources": [
+    {
+      "name": "fineweb_edu",
+      "dataset": "HuggingFaceFW/fineweb-edu",
+      "config_name": "CC-MAIN-2024-10",
+      "split": "train",
+      "text_field": "text",
+      "weight": 0.35,
+      "note": "Educational-quality web text - broad register, main corpus"
+    },
+    {
+      "name": "cosmopedia",
+      "dataset": "HuggingFaceTB/smollm-corpus",
+      "config_name": "cosmopedia-v2",
+      "split": "train",
+      "text_field": "text",
+      "weight": 0.28,
+      "note": "Synthetic textbooks, stories and how-tos - explanatory register the instruction-tuning stage builds on"
+    },
+    {
+      "name": "wikipedia",
+      "dataset": "wikimedia/wikipedia",
+      "config_name": "20231101.en",
+      "split": "train",
+      "text_field": "text",
+      "weight": 0.22,
+      "note": "Factual knowledge, deliberately capped - encyclopedic register only"
+    },
+    {
+      "name": "codeparrot_python",
+      "dataset": "codeparrot/codeparrot-clean",
+      "split": "train",
+      "text_field": "content",
+      "weight": 0.15,
+      "note": "Deduplicated Python from GitHub - the one register the prose sources never cover. text_field is 'content', not 'text'. Python only on purpose: at this capacity one language learned properly beats five learned badly. Single-config dataset, so config_name is omitted. check_mixture.py often shows a licence banner in the sample: 43% of files open with one, but they are 1.8% of characters, so that is the 300-char preview, not the corpus"
+    }
+  ]
+}
