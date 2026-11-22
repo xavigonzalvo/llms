@@ -523,3 +523,25 @@ def test_shipped_instruction_config_is_valid():
   assert sum(config.get_weights()) == pytest.approx(1.0)
   for source in config.sources:
     assert source['template'] in sft.TEMPLATES
+
+
+def test_seed_stats_continues_counters_across_a_resume(tmp_path, tok):
+  path = write_config(tmp_path, [local_source(tmp_path, make_rows(20))],
+                      max_length=64)
+  first = sft.SFTMixtureDataset(sft.SFTMixtureConfig(path), tok,
+                                max_length=64, batch_size=4)
+  next(iter(first))
+  before = first.get_stats()
+
+  resumed = sft.SFTMixtureDataset(sft.SFTMixtureConfig(path), tok,
+                                  max_length=64, batch_size=4)
+  resumed.seed_stats(before, batches=first.batches_generated)
+  assert resumed.get_stats()['local']['examples_used'] == (
+    before['local']['examples_used'])
+
+  next(iter(resumed))
+  after = resumed.get_stats()['local']
+  assert after['examples_used'] > before['local']['examples_used']
+  assert after['response_tokens'] > before['local']['response_tokens']
+  assert after['trained_tokens'] == after['response_tokens']
+  assert resumed.batches_generated == first.batches_generated + 1

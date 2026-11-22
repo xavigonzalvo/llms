@@ -14,7 +14,7 @@ Usage:
   python generate_trainer_call.py 100m
   python generate_trainer_call.py 5m \\
       --config-name gpt124m_ctx512_instructions_bf16 \\
-      --load-from ./checkpoints_large
+      --load-from ./checkpoints/checkpoints_gpt124m_ctx512_bf16
 """
 import argparse
 from pathlib import Path
@@ -46,30 +46,53 @@ MIN_WARMUP_STEPS = 20
 # - <dtype> is spelled out on every preset, not just the odd one out. Marking
 #   only float32 would leave bfloat16 reading as an unmarked default.
 #
+# Two things are uniform across every preset, and tests pin both so they cannot
+# drift apart again:
+#
+# - Warmup is always a 'warmup_frac', never a literal step count. See
+#   resolve_warmup_steps: a count means one preset name denotes a different
+#   schedule at every token budget, which is how the 124M bf16 preset ended up
+#   carrying 200 steps while the README documented 715 for the same run.
+# - Output goes to ./checkpoints/checkpoints_<preset name>, with logdir the
+#   same directory. Nothing has to be remembered or looked up to know where a
+#   run landed, and two presets can never share a directory -- which would
+#   interleave their checkpoints and leave resolve_checkpoint picking across
+#   both.
+#
 # They were called 'large'/'large_bf16'/'instructions' until 2026-08-17;
 # 'large' dated from a time when the only other preset was the same model at a
 # 256-token context, and never meant model size -- at 124M this is GPT-2
-# *small*. checkpoint_dir and logdir still say 'large' because they name runs
-# that already exist on disk; the mixture config was renamed with the presets,
-# since a corpus belongs to a training stage rather than to a model size and
-# the same file feeds every pretraining run.
+# *small*. The directories kept the old names until 2026-11-22, when they
+# moved onto the convention above; runs made before then are still on disk
+# under their old paths, which the README's results table lists. The mixture
+# config was renamed with the presets, since a corpus belongs to a training
+# stage rather than to a model size and the same file feeds every pretraining
+# run.
 TRAINING_CONFIGS = {
-    # The original pretraining preset, kept as-is so past runs stay
-    # reproducible. dtype is pinned to float32 explicitly: trainer.py now
-    # defaults to bfloat16, which would otherwise silently change this
-    # preset's numerics. For new pretraining runs use 'gpt124m_ctx512_bf16'.
+    # The original pretraining preset, kept so past runs stay reproducible in
+    # shape. dtype is pinned to float32 explicitly: trainer.py now defaults to
+    # bfloat16, which would otherwise silently change this preset's numerics.
+    # For new pretraining runs use 'gpt124m_ctx512_bf16'.
+    #
+    # Warmup is no longer the literal 4000 steps the recorded run used; like
+    # every preset it is now warmup_frac 0.03, which at that run's 390,625
+    # steps resolves to 11,719. That is a deliberate change rather than drift:
+    # 4000 steps at this preset's 20,480-token batch is 82M warmup tokens
+    # against GPT-3's 375M, so the fraction is closer to the convention the
+    # rest of the table follows. Pass --warmup-steps by hand to reproduce the
+    # old schedule exactly.
     'gpt124m_ctx512_fp32': {
         'batch_size': 10,
         'max_length': 512,
         'learning_rate': 5e-4,
         'weight_decay': 0.03,
-        'warmup_steps': 4000,
+        'warmup_frac': 0.03,
         'gradient_accumulation_steps': 4,
         'dtype': 'float32',
-        'checkpoint_dir': './checkpoints_large',
+        'checkpoint_dir': './checkpoints/checkpoints_gpt124m_ctx512_fp32',
         'model_name': 'gpt-124m-short-context',
         'mixture-config': 'mixture_config_pretrain_v1.json',
-        'logdir': './checkpoints/checkpoints_large/',
+        'logdir': './checkpoints/checkpoints_gpt124m_ctx512_fp32/',
     },
     # Pretraining retuned for bfloat16 compute, 2026-08-17.
     #
@@ -83,18 +106,26 @@ TRAINING_CONFIGS = {
     # at a 20k-token batch is *more* aggressive than 6e-4 at 500k, and 4000
     # warmup steps at this batch would warm up over 2.1B tokens against
     # GPT-3's 375M. See plans/trainer_speed_optimizations.md.
+    #
+    # warmup_frac 0.03 replaces the literal 200 steps this preset carried until
+    # 2026-11-22. A literal count holds the warmup constant in tokens -- 200
+    # steps at this batch is 105M at every budget -- and lets its share of the
+    # run float: 200 is 1.0% of a 10b run and 4.2% of a 2.5b one, under one
+    # preset name. The fraction holds the share instead, which is what the
+    # schedule's shape depends on. At 10b it resolves to 572 steps, or 300M
+    # tokens against GPT-3's 375M.
     'gpt124m_ctx512_bf16': {
         'batch_size': 16,
         'max_length': 512,
         'learning_rate': 6e-4,
         'weight_decay': 0.1,
-        'warmup_steps': 200,
-        'gradient_accumulation_steps': 32,
+        'warmup_frac': 0.03,
+        'gradient_accumulation_steps': 64,
         'dtype': 'bfloat16',
-        'checkpoint_dir': './checkpoints_large_bf16',
+        'checkpoint_dir': './checkpoints/checkpoints_gpt124m_ctx512_bf16',
         'model_name': 'gpt-124m-short-context',
         'mixture-config': 'mixture_config_pretrain_v1.json',
-        'logdir': './checkpoints/checkpoints_large_bf16/',
+        'logdir': './checkpoints/checkpoints_gpt124m_ctx512_bf16/',
     },
     # Fine-tuning, retuned 2026-08-17. Until then this preset was field-for-
     # field 'gpt124m_ctx512_fp32' with a shorter warmup and a different dtype:
@@ -163,9 +194,12 @@ TRAINING_CONFIGS = {
     # 6e-4 and 0.5M-token batch from:
     #   - 8 x 128 x 512 = 524,288 tokens per optimizer step, GPT-3's 0.5M.
     #   - learning_rate 3e-4, half the 125M's 6e-4, as in the paper's table.
-    #   - warmup_steps 715 = GPT-3's 375M warmup tokens / 524,288. Note the
-    #     124M bf16 preset says 200 here while the README documents 715 for the
-    #     same run; that disagreement is untouched, not resolved.
+    #   - warmup, which GPT-3 sizes at 375M tokens = 715 steps at this batch.
+    #     Declared as warmup_frac 0.03 rather than that count, like every
+    #     preset here, which trades hitting 375M at one budget for a schedule
+    #     shape that holds at all of them: 3% is 715 steps only near 12.5b, and
+    #     the 28b run on disk warmed up over 1,602 steps / 840M tokens. See
+    #     resolve_warmup_steps.
     'gpt354m_ctx512_bf16': {
         'batch_size': 8,
         'max_length': 512,
@@ -188,7 +222,19 @@ TRAINING_CONFIGS = {
     # "half the 124M's 5e-4", which is now 3e-5. Only the warmup was carried
     # across. Retune against the 124M preset above (effective batch 64,
     # learning_rate ~1.5e-5 if the halving rule still holds) before running
-    # this; nothing has, so nothing has been invalidated yet.
+    # this again.
+    #
+    # It HAS been run since: checkpoints/checkpoints_gpt354m_ctx512_instructions
+    # holds a completed 100m fine-tune from 2026-08-21 (4,882 steps, warmup
+    # 146, from checkpoint_9630 of the 354M pretraining run) made field-for-
+    # field with the values below. So that checkpoint carries a learning rate
+    # ~8x the 124M preset's and a weight decay the pretraining stage has since
+    # moved off; judge its outputs with that in mind rather than as a tuned
+    # baseline.
+    #
+    # The mixture is instructions_v2, not v1: this is the fine-tune of a base
+    # model pretrained on mixture_config_pretrain_v2.json, which carries Python
+    # at 0.15, and v1 has no coding source at all to reach it through.
     'gpt354m_ctx512_instructions_bf16': {
         'batch_size': 4,
         'max_length': 512,
@@ -197,11 +243,11 @@ TRAINING_CONFIGS = {
         'warmup_frac': 0.03,
         'gradient_accumulation_steps': 10,
         'dtype': 'bfloat16',
-        'checkpoint_dir': './checkpoints_gpt354m_ctx512_instructions',
+        'checkpoint_dir': './checkpoints/checkpoints_gpt354m_ctx512_instructions_bf16',
         'model_name': 'gpt-354m-short-context',
         'task_name': 'instruction_tuning',
-        'mixture-config': 'mixture_config_instructions_v1.json',
-        'logdir': './checkpoints/checkpoints_gpt354m_ctx512_instructions/',
+        'mixture-config': 'mixture_config_instructions_v2.json',
+        'logdir': './checkpoints/checkpoints_gpt354m_ctx512_instructions_bf16/',
     },
 }
 
@@ -227,8 +273,9 @@ def resolve_checkpoint(path):
     """Resolve a checkpoint directory or file to the file trainer.py loads.
 
     Accepts a directory because that is how a run is named everywhere else
-    here -- ./checkpoints_large is the run, checkpoint_final.pkl is an
-    implementation detail of it. Passing the file directly still works.
+    here -- ./checkpoints/checkpoints_gpt124m_ctx512_bf16 is the run,
+    checkpoint_final.pkl is an implementation detail of it. Passing the file
+    directly still works.
 
     Args:
         path: A checkpoint file, or a directory containing checkpoints
@@ -301,45 +348,48 @@ def calculate_steps(total_tokens, batch_size, max_length, grad_accum=1):
 
 
 def resolve_warmup_steps(steps, config):
-    """Resolve a preset's warmup declaration into a step count for this run.
+    """Resolve a preset's warmup fraction into a step count for this run.
 
-    A preset declares its warmup exactly one of two ways:
+    Every preset declares its warmup as 'warmup_frac', a share of the run, and
+    a preset declaring a literal 'warmup_steps' is refused.
 
-    - 'warmup_frac', a share of the run. Fine-tuning presets use this because
-      their length is whatever the token budget buys, and a literal count means
-      a different schedule at every budget: 40 steps is 16% of a 5m run and
-      0.8% of a 100m one, under the same preset name.
-    - 'warmup_steps', a literal count. Pretraining presets use this because
-      their warmups are sized against GPT-3's 375M warmup *tokens*, a fixed
-      quantity that a share of the run would not track.
+    The two forms fix different quantities and neither fixes both. A literal
+    count holds the warmup constant in tokens and lets its share of the run
+    float; a fraction holds the share and lets the token count follow the
+    budget. The share is what the schedule's shape depends on, and it is the
+    one that drifts unnoticed: 40 steps is 16% of a 5m run and 0.8% of a 100m
+    one, and 200 steps is 1.0% of a 10b run against 4.2% of a 2.5b one, all
+    under one preset name.
 
-    Either way the answer is capped at a quarter of the run: trainer.py rejects
-    warmup >= train_steps outright, since the cosine decay would have nothing
-    left to decay over, and anything approaching that is a warmup-only run.
+    So 0.03 is a schedule choice, not a way of hitting GPT-3's 375M warmup
+    *tokens*: 3% comes to that figure only near a 12.5b budget, where it is the
+    715 steps GPT-3's table implies at a 0.5M-token batch. At 10b it is 572
+    steps / 300M tokens, and the 28b run already on disk warmed up over 1,602
+    steps / 840M.
+
+    The answer is floored at MIN_WARMUP_STEPS and capped at a quarter of the
+    run: trainer.py rejects warmup >= train_steps outright, since the cosine
+    decay would have nothing left to decay over, and anything approaching that
+    is a warmup-only run.
 
     Args:
         steps: Optimizer steps the run will take
-        config: Preset, setting exactly one of warmup_frac / warmup_steps
+        config: Preset, which must set warmup_frac and not warmup_steps
 
     Returns:
         Tuple of (warmup steps, note to print about a cap, or None)
     """
     frac = config.get('warmup_frac')
-    literal = config.get('warmup_steps')
-    if (frac is None) == (literal is None):
+    if frac is None or 'warmup_steps' in config:
         raise SystemExit(
-            f"A preset sets exactly one of 'warmup_frac' or 'warmup_steps'; "
-            f"this one sets {'both' if frac is not None else 'neither'}.")
+            "A preset declares its warmup as 'warmup_frac', a share of the "
+            "run; this one sets "
+            f"{'warmup_steps' if frac is None else 'both'}.")
 
-    wanted = literal if frac is None else max(MIN_WARMUP_STEPS,
-                                              round(frac * steps))
-
+    wanted = max(MIN_WARMUP_STEPS, round(frac * steps))
     capped = min(wanted, steps // 4)
     if capped == wanted:
         return wanted, None
-    if frac is None:
-        return capped, (f"NOTE: {steps} steps is too short for the preset's "
-                        f"{wanted} warmup steps; using {capped}.")
     return capped, (f"NOTE: {steps} steps is too short to warm up over the "
                     f"{MIN_WARMUP_STEPS}-step minimum; using {capped}.")
 
@@ -474,7 +524,8 @@ Examples:
         raise SystemExit(
             f"--config-name {args.config_name} fine-tunes an existing model, "
             f"so it needs --load-from pointing at the pretraining run to "
-            f"start from, e.g. --load-from ./checkpoints_large")
+            f"start from, e.g. --load-from "
+            f"./checkpoints/checkpoints_gpt124m_ctx512_bf16")
 
     if args.load_from:
         config['load_from'] = str(resolve_checkpoint(args.load_from))

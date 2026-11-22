@@ -6,3 +6,4 @@ checkpoints_*/
 torchenv/
 __pycache__/
 .env
+events.out.tfevents.*

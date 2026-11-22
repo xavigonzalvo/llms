@@ -5,7 +5,7 @@ Point it at a directory; it finds every `stats.jsonl` underneath, serves a page
 of charts for whatever metrics those files contain, and shows the current
 mixture statistics per source.
 
-  python stats_viewer.py ./checkpoints_large
+  python stats_viewer.py ./checkpoints
   python stats_viewer.py . --port 8080
 
 The page polls while training runs, so it can be left open. Nothing outside the
@@ -13,6 +13,7 @@ standard library is needed: files are parsed incrementally here and the charts
 are drawn in the browser.
 """
 import argparse
+import hashlib
 import json
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,15 +55,26 @@ def find_stats_files(root):
 class RunReader:
   """Incrementally parses one stats file, keeping earlier work.
 
-  The file is appended to while training runs, so each poll only reads the
+  The file is appended to while training runs, so each poll only parses the
   bytes added since the last one. A partial final line (a write caught
   mid-flight) is left unparsed and picked up on the next read.
+
+  Parsing is what is saved, not reading: every poll re-reads the bytes it has
+  already consumed and checks they still hash to the same thing. Cheap at these
+  sizes, and it is what lets the reader notice a file that was rewritten
+  underneath it rather than appended to -- a truncation, a replacement, or a
+  repair pass -- instead of stitching a summary out of two different versions.
   """
 
   def __init__(self, path):
     self.path = Path(path)
+    self._reset()
+
+  def _reset(self):
+    """Drop everything parsed so far and start the file again."""
     self._offset = 0
     self._pending = b''
+    self._digest = hashlib.blake2b()
     self._run = {
       'total_steps': None,
       'start_step': 0,
@@ -76,21 +88,22 @@ class RunReader:
   def read(self):
     """Parse any newly appended records and return the run summary."""
     try:
-      size = self.path.stat().st_size
+      with open(self.path, 'rb') as f:
+        consumed = f.read(self._offset)
+        chunk = f.read()
     except OSError:
       return self._run
 
-    if size < self._offset:
-      # The file was truncated or replaced; start over rather than emit a
-      # summary stitched from two different files.
-      self.__init__(self.path)
-      size = self.path.stat().st_size
+    if (len(consumed) < self._offset
+        or hashlib.blake2b(consumed).digest() != self._digest.digest()):
+      # The bytes already parsed are not the bytes on disk any more, so the
+      # whole file has to be read again from the start.
+      self._reset()
+      chunk = consumed + chunk
 
-    if size > self._offset:
-      with open(self.path, 'rb') as f:
-        f.seek(self._offset)
-        chunk = f.read()
+    if chunk:
       self._offset += len(chunk)
+      self._digest.update(chunk)
       chunk = self._pending + chunk
       lines = chunk.split(b'\n')
       # The trailing element is whatever follows the last newline: either empty

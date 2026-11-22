@@ -15,7 +15,7 @@ This folder contains scripts to:
 Generate outputs from your trained checkpoint:
 
 ```bash
-python generate.py checkpoints_large/ \
+python generate.py ../checkpoints/checkpoints_gpt124m_ctx512_bf16/ \
   --output outputs/trained_step_101556.json \
   --model-label "trained" \
   --temperature 0.7 \
@@ -25,7 +25,7 @@ python generate.py checkpoints_large/ \
 Generate outputs from GPT-2 reference:
 
 ```bash
-python generate.py checkpoints_large_1/gpt2_hf_converted.pkl \
+python generate.py ../checkpoints/checkpoints_gpt2/gpt2_hf_converted.pkl \
   --output outputs/gpt2_reference.json \
   --model-label "gpt2" \
   --temperature 0.7 \
@@ -123,7 +123,7 @@ The most important discovery in science was
 
 Generate with custom prompts:
 ```bash
-python generate.py checkpoints_large/ \
+python generate.py ../checkpoints/checkpoints_gpt124m_ctx512_bf16/ \
   --output outputs/trained_custom.json \
   --prompts-file prompts.txt \
   --model-label "trained"

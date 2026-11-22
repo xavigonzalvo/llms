@@ -43,6 +43,18 @@ def collect_all_metrics(checkpoint_dir):
   checkpoint_files = list(checkpoint_dir.glob('checkpoint_*.pkl'))
 
   if not checkpoint_files:
+    # ./checkpoints holds one directory per run rather than checkpoints
+    # themselves, so pointing here is a near-miss worth naming: without this
+    # the caller just gets "0 steps" and no idea why.
+    runs = sorted(child.name for child in checkpoint_dir.glob('*')
+                  if child.is_dir() and (
+                    any(child.glob('checkpoint_*.pkl'))
+                    or (child / 'stats.jsonl').exists()))
+    if runs:
+      print(f"No checkpoints directly in {checkpoint_dir}; it holds "
+            f"{len(runs)} run(s). Point --checkpoint-dir at one of:")
+      for run in runs:
+        print(f"  {checkpoint_dir / run}")
     return [], [], [], [], []
 
   # Sort by checkpoint number (extract number from checkpoint_XXXX.pkl)

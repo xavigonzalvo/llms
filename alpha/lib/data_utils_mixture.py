@@ -577,6 +577,42 @@ class MixtureDataset:
         jnp.array(batch["targets"])
       )
 
+  # Maps the keys get_stats() reports back onto the counters they came from,
+  # so a previous run's statistics can be loaded back in.
+  _STATS_TO_COUNTER = {
+    'docs_read': 'docs_processed',
+    'docs_skipped': 'docs_skipped',
+    'tokens_read': 'tokens_processed',
+    'sequences_generated': 'sequences_generated',
+    'epoch': 'epoch',
+  }
+
+  def seed_stats(self, sources: Dict[str, Any], batches: int = 0):
+    """Continue the usage counters from a previous run's statistics.
+
+    A resumed run builds a fresh mixture, so its counters start at zero even
+    though the model has already trained on the tokens the earlier run
+    streamed. Seeding them keeps 'trained tokens' and the realized mixture
+    weights cumulative across restarts. Only the tallies are restored -- the
+    streams themselves still start from the beginning of their shards.
+
+    Sources in the statistics that are no longer in the mixture are ignored,
+    which is what makes it safe to resume after editing the mixture config.
+
+    Args:
+      sources: Per-source statistics as returned by get_stats().
+      batches: Batches the earlier run generated.
+    """
+    for ds_info in self.datasets:
+      prior = sources.get(ds_info['name'])
+      if not isinstance(prior, dict):
+        continue
+      for stat_key, counter in self._STATS_TO_COUNTER.items():
+        value = prior.get(stat_key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+          ds_info[counter] = int(value)
+    self.batches_generated = int(batches)
+
   def get_stats(self) -> Dict[str, Any]:
     """Get statistics about dataset usage.
 

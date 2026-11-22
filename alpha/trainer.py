@@ -342,6 +342,21 @@ def main():
                       help='Disable JSONL stats logging entirely')
   args = parser.parse_args()
 
+  # ./checkpoints is the *container* of per-run directories (see
+  # generate_trainer_call.py: every preset writes to
+  # ./checkpoints/checkpoints_<preset name>), so writing checkpoint_*.pkl
+  # straight into it would scatter one run's files among the other runs'
+  # directories -- which is exactly the interleaving the convention prevents,
+  # and it is what the bare default used to do. Refuse it instead of silently
+  # making the mess.
+  checkpoint_dir = Path(args.checkpoint_dir)
+  if checkpoint_dir.name == 'checkpoints':
+    raise SystemExit(
+      f"--checkpoint-dir {args.checkpoint_dir} is the directory that holds "
+      f"runs, not a run. Pass a subdirectory of it, e.g. "
+      f"{args.checkpoint_dir.rstrip('/')}/checkpoints_<run name>, or use "
+      f"generate_trainer_call.py to build the command.")
+
   # Check devices
   devices = jax.devices()
   print(f"\nDevices: {devices}")
@@ -538,6 +553,34 @@ def main():
     writer = SummaryWriter(str(logdir))
     print(f"TensorBoard logging to: {logdir}")
 
+  # Carry the cumulative counters across a resume. Both the token counter below
+  # and the mixture's per-source tallies live in memory only, so a resumed run
+  # restarts them at zero and every total in the stats file drops back to the
+  # origin mid-run.
+  tokens_before_resume = 0
+  resume_state = None
+  if start_step > 0:
+    # Every step streams exactly one effective batch, so the tokens trained
+    # before the resume point follow from the step number -- no history needed.
+    # It assumes the batch shape has not changed across the resume, which is
+    # also what makes the loss curve comparable across it.
+    tokens_before_resume = (start_step * config['batch_size']
+                            * config['gradient_accumulation_steps']
+                            * config['max_length'])
+    print(f"Continuing token count from {tokens_before_resume:,}")
+    # The mixture's tallies cannot be derived that way -- which source each
+    # sequence came from is only recorded in the stats file.
+    if config['stats_file'] is not None and hasattr(train_iter, 'seed_stats'):
+      resume_state = stats_logger.read_resume_state(
+        config['stats_file'], start_step)
+      if resume_state['sources']:
+        train_iter.seed_stats(resume_state['sources'],
+                              batches=resume_state['batches'])
+        print(f"Continuing mixture statistics from "
+              f"{resume_state['batches']:,} batches")
+      else:
+        resume_state = None
+
   # Initialize JSONL stats log (read by stats_viewer.py)
   stats_log = None
   if config['stats_file'] is not None:
@@ -545,7 +588,8 @@ def main():
       config['stats_file'],
       total_steps=config['train_steps'],
       start_step=start_step,
-      config={**config, 'num_params': int(num_params)})
+      config={**config, 'num_params': int(num_params)},
+      carried=resume_state)
     # Announce the checkpoint schedule up front so the viewer can show when the
     # first one is due instead of waiting for it to happen.
     stats_log.log_checkpoint(next_step=next_checkpoint_step(start_step, config))
@@ -563,7 +607,9 @@ def main():
   start_time = time.time()
   best_loss = float('inf') if not metrics['val_loss'] else min(metrics['val_loss'])
 
-  # Track tokens processed
+  # Tokens streamed by this process. Throughput divides it by the time this
+  # process has been running, so it stays run-local; the reported total adds
+  # what earlier runs streamed before the resume point.
   tokens_processed = 0
 
   # Track actual training step (for logging/checkpoints)
@@ -613,6 +659,7 @@ def main():
       metrics['learning_rate'].append(float(current_lr))
 
       elapsed = time.time() - start_time
+      tokens_total = tokens_before_resume + tokens_processed
 
       # Log to TensorBoard
       if writer is not None:
@@ -621,7 +668,7 @@ def main():
         writer.add_scalar('loss/best', best_loss, actual_step)
         writer.add_scalar('learning_rate', float(current_lr), actual_step)
         writer.add_scalar('throughput/tokens_per_sec', tokens_processed / elapsed, actual_step)
-        writer.add_scalar('throughput/tokens_total', tokens_processed, actual_step)
+        writer.add_scalar('throughput/tokens_total', tokens_total, actual_step)
 
       # Log to the JSONL stats file
       if stats_log is not None:
@@ -633,7 +680,7 @@ def main():
           'perplexity/val': float(jnp.exp(val_loss)),
           'learning_rate': float(current_lr),
           'throughput/tokens_per_sec': tokens_processed / elapsed,
-          'throughput/tokens_total': tokens_processed,
+          'throughput/tokens_total': tokens_total,
         })
 
       effective_batch_size = config['batch_size'] * config['gradient_accumulation_steps']
@@ -644,7 +691,7 @@ def main():
          f"Train Loss: {train_loss:.4f} | "
          f"Val Loss: {val_loss:.4f} | "
          f"Best Loss: {best_loss:.4f} | "
-         f"Tokens: {tokens_processed:,} | "
+         f"Tokens: {tokens_total:,} | "
          f"{tokens_per_sec:.0f} tok/s")
 
     # Save checkpoint. This is deliberately a sibling of the evaluation block,

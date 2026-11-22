@@ -28,6 +28,13 @@ SPECIAL_TOKENS = {USER_MARK, ASSISTANT_MARK, END_MARK}
 INSTRUCTION_STOPS = (USER_MARK, ASSISTANT_MARK, END_MARK)
 COMPLETION_STOPS = (END_MARK,)
 
+# A pasted code snippet arrives as many lines, and read a line at a time each
+# one is sent off as its own prompt -- so a block has to be delimited. A line
+# opening with a fence starts one and the closing fence ends it, which is what
+# a whole fenced block pasted at once looks like too.
+PASTE_FENCE = "```"
+PASTE_END = "/end"
+
 
 def load_checkpoint(checkpoint_path):
   """Load a training checkpoint.
@@ -100,6 +107,47 @@ def truncate_at_stop(text, stops):
   return (text[:min(found)] if found else text).strip()
 
 
+def read_block(prompt, continuation="... "):
+  """Read one prompt from the terminal, a fenced block counting as one prompt.
+
+  A line that opens with '```' (or the '/paste' command) starts a multi-line
+  block, which ends at the next '```' or '/end' line. Everything between the
+  two is one prompt, so pasted code keeps its line breaks instead of being
+  sent off a line at a time, and a line inside it that starts with '/' stays
+  text rather than being read as a command.
+
+  Args:
+    prompt: Prompt shown for the first line
+    continuation: Prompt shown for the lines inside a block
+
+  Returns:
+    The prompt text, without the fences
+
+  Raises:
+    EOFError: End of input on the first line
+  """
+  first = input(prompt)
+  opener = first.strip()
+  # A fence may carry a language tag ('```python'), which is not part of the
+  # prompt, so the opening line is dropped either way.
+  if not opener.startswith(PASTE_FENCE) and opener.lower() != '/paste':
+    return opener
+
+  lines = []
+  while True:
+    try:
+      line = input(continuation)
+    except EOFError:
+      # Ctrl-D closes an unterminated block rather than losing what was typed.
+      break
+    if line.strip() == PASTE_FENCE or line.strip().lower() == PASTE_END:
+      break
+    lines.append(line)
+  # Only the surrounding blank lines go; the indentation of the first line is
+  # part of the snippet.
+  return "\n".join(lines).strip("\n")
+
+
 def fit_history(history, gpt_tokenizer, budget):
   """Drop the oldest exchanges until the rendered prompt fits in `budget`.
 
@@ -149,7 +197,11 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
   print(f"Max tokens: {max_tokens}")
   print(f"Instruction format: {'Enabled' if use_instruction_format else 'Disabled'}")
   print("\nType your prompt and press Enter to generate text.")
+  print("For code or any multi-line prompt, open with ``` (or /paste), then")
+  print("close with ``` (or /end) on a line of its own.")
   print("Commands:")
+  print("  /paste         - Start a multi-line prompt, ended by /end or ```")
+  print("  /file <path>   - Send the contents of a file as the prompt")
   print("  /temp <value>  - Set temperature (e.g., /temp 0.8)")
   print("  /topk <value>  - Set top-k, 0 for the full vocabulary (e.g., /topk 40)")
   print("  /tokens <value> - Set max tokens (e.g., /tokens 150)")
@@ -175,17 +227,35 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
 
   while True:
     try:
-      user_input = input("You: ").strip()
+      user_input = read_block("You: ")
 
       if not user_input:
         continue
 
-      # Handle commands
-      if user_input.startswith('/'):
+      # Handle commands. Only a single-line prompt can be one: a fenced block
+      # is returned with its fences stripped, so its lines never reach here.
+      if user_input.startswith('/') and '\n' not in user_input:
         parts = user_input.split()
         cmd = parts[0].lower()
 
-        if cmd in ['/quit', '/exit']:
+        if cmd == '/file':
+          # Reading the file beats pasting it: no terminal paste limits, no
+          # fence to remember, and the bytes are exactly what is on disk.
+          if len(parts) < 2:
+            print("Usage: /file <path>")
+            continue
+          path = Path(user_input.split(maxsplit=1)[1].strip())
+          try:
+            user_input = path.read_text()
+          except OSError as e:
+            print(f"Could not read {path}: {e}")
+            continue
+          if not user_input.strip():
+            print(f"{path} is empty")
+            continue
+          print(f"Loaded {path} ({len(user_input)} characters)")
+          # Falls through to generation with the file as the prompt.
+        elif cmd in ['/quit', '/exit']:
           print("\nGoodbye!")
           break
         elif cmd == '/clear':
@@ -286,9 +356,11 @@ def chat_loop(model_instance, params, gpt_tokenizer, config,
           {"role": "assistant", "content": response}]
 
       print("\r" + " " * 20 + "\r", end="")  # Clear "Generating..."
-      print(f"Model: {response.replace(chr(10), ' ')}\n")
+      # Printed with its line breaks intact: a flattened response is unreadable
+      # as soon as the model answers with code.
+      print(f"Model: {response}\n")
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
       print("\n\nGoodbye!")
       break
     except Exception as e:
@@ -320,9 +392,14 @@ def main():
     print("\nAvailable checkpoints:")
     checkpoint_dir = Path('./checkpoints')
     if checkpoint_dir.exists():
+      # Runs live one level down, in ./checkpoints/checkpoints_<name>/ -- a
+      # glob of the container alone finds nothing and prints an empty list.
       checkpoints = sorted(checkpoint_dir.glob('checkpoint_*.pkl'))
+      checkpoints += sorted(checkpoint_dir.glob('*/checkpoint_final.pkl'))
       for cp in checkpoints:
         print(f"  {cp}")
+      if not checkpoints:
+        print(f"  (none found under {checkpoint_dir})")
     return
 
   print(f"\nLoading checkpoint from {checkpoint_path}...")

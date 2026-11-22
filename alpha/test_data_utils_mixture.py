@@ -18,6 +18,7 @@ from datasets import Dataset
 
 from lib import data_utils_mixture
 from lib.data_utils_mixture import MixtureDataset, MixtureDatasetConfig
+from lib import stats_logger
 from lib.stats_logger import StatsLogger, read_stats
 from lib.tokenizer import get_tokenizer
 
@@ -917,3 +918,83 @@ class TestStatsLogging:
     shares = [s['actual_weight'] for s in record['sources'].values()]
     assert sum(shares) == pytest.approx(1.0)
     assert record['sources']["a"]['target_weight'] == pytest.approx(0.75)
+
+
+class TestSeedStats:
+  """Tests for carrying usage counters across a resume."""
+
+  def test_seeded_counters_continue_instead_of_restarting(self, build):
+    """A resumed mixture keeps counting from the earlier run's totals."""
+    first = build([("a", 0.5, docs(20)), ("b", 0.5, docs(20, "beta"))],
+                  max_length=32, batch_size=8, seed=3)
+    take(first, 10)
+    before = first.get_stats()
+
+    resumed = build([("a", 0.5, docs(20)), ("b", 0.5, docs(20, "beta"))],
+                    max_length=32, batch_size=8, seed=3)
+    resumed.seed_stats(before, batches=first.batches_generated)
+    take(resumed, 10)
+    after = resumed.get_stats()
+
+    assert resumed.batches_generated == 20
+    for name, stats in after.items():
+      assert stats["sequences_generated"] > before[name]["sequences_generated"]
+      assert stats["docs_read"] >= before[name]["docs_read"]
+      assert stats["trained_tokens"] == stats["sequences_generated"] * 32
+    total = sum(s["sequences_generated"] for s in after.values())
+    assert total == 20 * resumed.batch_size
+
+  def test_seeding_before_iteration_reports_the_earlier_totals(self, build):
+    """Stats read straight after seeding equal what was seeded."""
+    dataset = build([("a", 1.0, docs(4))], max_length=32)
+    dataset.seed_stats({"a": {"docs_read": 7, "docs_skipped": 2,
+                              "tokens_read": 900,
+                              "sequences_generated": 5, "epoch": 3}},
+                       batches=4)
+    stats = dataset.get_stats()["a"]
+
+    assert stats["docs_read"] == 7
+    assert stats["docs_skipped"] == 2
+    assert stats["tokens_read"] == 900
+    assert stats["sequences_generated"] == 5
+    assert stats["trained_tokens"] == 5 * 32
+    assert stats["epoch"] == 3
+    assert dataset.batches_generated == 4
+
+  def test_sources_absent_from_the_statistics_are_left_alone(self, build):
+    """Resuming after a mixture edit seeds what it can and ignores the rest."""
+    dataset = build([("a", 0.5, docs(4)), ("b", 0.5, docs(4, "beta"))],
+                    max_length=32)
+    dataset.seed_stats({"a": {"sequences_generated": 5},
+                        "gone": {"sequences_generated": 99}}, batches=2)
+    stats = dataset.get_stats()
+
+    assert stats["a"]["sequences_generated"] == 5
+    assert stats["b"]["sequences_generated"] == 0
+    assert set(stats) == {"a", "b"}
+
+  def test_totals_survive_a_resume_through_the_stats_file(self, build, tmp_path):
+    """The full loop: log, read the totals back, seed a fresh mixture, log again."""
+    path = tmp_path / 'run' / 'stats.jsonl'
+    sources = [("a", 0.5, docs(20)), ("b", 0.5, docs(20, "beta"))]
+
+    first = build(sources, max_length=32, batch_size=8, seed=3)
+    take(first, 10)
+    with StatsLogger(path, total_steps=20) as logger:
+      logger.log_sources(10, first.get_stats(), batches=first.batches_generated)
+
+    carried = stats_logger.read_resume_state(path, start_step=10)
+    resumed = build(sources, max_length=32, batch_size=8, seed=3)
+    resumed.seed_stats(carried['sources'], batches=carried['batches'])
+    take(resumed, 10)
+    with StatsLogger(path, total_steps=20, start_step=10,
+                     carried=carried) as logger:
+      logger.log_sources(20, resumed.get_stats(),
+                         batches=resumed.batches_generated)
+
+    final = stats_logger.read_resume_state(path, start_step=20)
+    assert final['batches'] == 20
+    # Twenty batches of eight sequences, whichever run drew them.
+    assert sum(s['sequences_generated']
+               for s in final['sources'].values()) == 20 * 8
+    assert sum(s['trained_tokens'] for s in final['sources'].values()) == 20 * 8 * 32

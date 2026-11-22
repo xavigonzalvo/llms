@@ -1,0 +1,82 @@
+{
+  "description": "Instruction mixture for fine-tuning the 354M model. v1 plus a Python coding source (0.20), so that the code register the 354M base model picked up from mixture_config_pretrain_v2.json (codeparrot at 0.15) is actually reachable through an instruction. The 0.20 comes out of the two largest prose sources -- alpaca_cleaned 0.35 -> 0.22 and dolly 0.25 -> 0.18 -- taken mostly from alpaca_cleaned as the broadest and most redundant of the five; local_seed, no_robots and everyday_chat are untouched, the first because 0.10 is already its floor and the other two because each is the only source of what it buys. Frozen -- to change it, copy this to _v3 and edit that, so a checkpoint's config file still describes the run that produced it.",
+  "max_length": 512,
+  "mask_prompt": true,
+  "on_overflow": "drop",
+  "sources": [
+    {
+      "name": "local_seed",
+      "dataset": "local",
+      "path": "data/instruction-data.json",
+      "template": "alpaca",
+      "fields": {
+        "instruction": "instruction",
+        "input": "input",
+        "output": "output"
+      },
+      "weight": 0.1,
+      "note": "The original 1,100-example file - kept at a small weight so losses stay roughly comparable to the pre-mixture runs without dominating them"
+    },
+    {
+      "name": "alpaca_cleaned",
+      "dataset": "yahma/alpaca-cleaned",
+      "split": "train",
+      "template": "alpaca",
+      "fields": {
+        "instruction": "instruction",
+        "input": "input",
+        "output": "output"
+      },
+      "weight": 0.22,
+      "note": "52K short single-turn instructions in exactly the local file's shape - still the bulk source, and the register the model has the best chance of fitting. Down from 0.35 in v1: it pays most of the coding source's weight because it is the one source whose register the others already partly cover"
+    },
+    {
+      "name": "dolly",
+      "dataset": "databricks/databricks-dolly-15k",
+      "split": "train",
+      "template": "alpaca",
+      "fields": {
+        "instruction": "instruction",
+        "input": "context",
+        "output": "response"
+      },
+      "weight": 0.18,
+      "note": "Human-written, and half its examples answer from a supplied passage - the one source that teaches grounding rather than recall. Names its columns 'context'/'response', which is why the field map exists. Down from 0.25 in v1"
+    },
+    {
+      "name": "no_robots",
+      "dataset": "HuggingFaceH4/no_robots",
+      "split": "train",
+      "template": "messages",
+      "fields": {
+        "messages": "messages"
+      },
+      "weight": 0.15,
+      "note": "10K entirely human-written demonstrations across open generation, rewriting and summarization - the quality anchor against Alpaca's synthetic uniformity"
+    },
+    {
+      "name": "everyday_chat",
+      "dataset": "HuggingFaceTB/smoltalk",
+      "config_name": "everyday-conversations",
+      "split": "train",
+      "template": "messages",
+      "fields": {
+        "messages": "messages"
+      },
+      "weight": 0.15,
+      "note": "Short multi-turn dialogue. chat_jax.py keeps five exchanges of history at inference, and nothing else here is multi-turn, so without this the chat path is entirely out of distribution"
+    },
+    {
+      "name": "code_python",
+      "dataset": "HuggingFaceTB/smoltalk",
+      "config_name": "self-oss-instruct",
+      "split": "train",
+      "template": "messages",
+      "fields": {
+        "messages": "messages"
+      },
+      "weight": 0.2,
+      "note": "Python coding instructions, the register v1 had none of. Answers explain first and then give a documented function, which is the shape wanted at inference, and it is 'messages' like everyday_chat so it arrives through the same chat path chat_jax.py prompts with. Python only on purpose - it matches the pretraining mixture, which is Python-only for the same capacity reason. The longest source here: median 347 formatted tokens against alpaca_cleaned's 152, p90 606, and 17% exceed max_length (63 of 375 reads over a 150-batch check). Dropped examples are re-drawn rather than counted, so the realized share is the full 20% -- the cost is that the kept examples skew toward shorter answers, which is the useful direction at this size, and that a 250-step fine-tune reads ~1.2x this source's weight in examples. Alternatives rejected: iamtarun/python_code_instructions_18k_alpaca (median 152, but terse code with no explanation) and sahil2801/CodeAlpaca-20k (shortest of the three and the lowest quality)"
+    }
+  ]
+}

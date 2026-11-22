@@ -668,6 +668,40 @@ class SFTMixtureDataset:
       batch = self._get_batch()
       yield jnp.array(batch["inputs"]), jnp.array(batch["targets"])
 
+  # Keys get_stats() reports that map straight back onto a counter, so a
+  # previous run's statistics can be loaded back in. 'sequences_generated',
+  # 'trained_tokens' and 'tokens_read' are derived from these and so are not
+  # listed here.
+  _STATS_TO_COUNTER = {
+    'examples_used': 'examples_used',
+    'examples_skipped': 'examples_skipped',
+    'examples_dropped': 'examples_dropped',
+    'prompt_tokens': 'prompt_tokens',
+    'response_tokens': 'response_tokens',
+    'epoch': 'epoch',
+  }
+
+  def seed_stats(self, sources: Dict[str, Any], batches: int = 0):
+    """Continue the usage counters from a previous run's statistics.
+
+    See MixtureDataset.seed_stats: a resumed run rebuilds the mixture, so
+    without this its tallies restart at zero mid-run. Sources that are no
+    longer in the config are ignored.
+
+    Args:
+      sources: Per-source statistics as returned by get_stats().
+      batches: Batches the earlier run generated.
+    """
+    for info in self.datasets:
+      prior = sources.get(info['name'])
+      if not isinstance(prior, dict):
+        continue
+      for stat_key, counter in self._STATS_TO_COUNTER.items():
+        value = prior.get(stat_key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+          info[counter] = int(value)
+    self.batches_generated = int(batches)
+
   def get_stats(self) -> Dict[str, Any]:
     """Get per-source usage statistics.
 

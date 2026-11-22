@@ -10,7 +10,7 @@ are recorded over time rather than only printed.
 The format is JSON Lines. Every record has a "type" and a "wall_time":
 
   {"type": "run",     "wall_time": t, "total_steps": N, "start_step": S,
-   "config": {...}}
+   "config": {...}, "carried": {"sources": {...}, "batches": N} | null}
   {"type": "scalars", "wall_time": t, "step": N, "values": {name: number}}
   {"type": "sources", "wall_time": t, "step": N, "batches": N,
    "sources": {name: {...}}}
@@ -26,6 +26,9 @@ Appending rather than rewriting is what makes the file safe to tail: a reader
 can parse whatever complete lines exist and come back later for the rest. It
 also means resuming a run appends a second "run" record to the same file
 instead of truncating the history -- readers treat the last one as current.
+Its "carried" field records the cumulative totals the resumed run picked its
+counters up from, which is what read_resume_state needs to add up the segments
+of a restarted run without counting the same tokens twice.
 """
 import json
 import time
@@ -73,9 +76,14 @@ class StatsLogger:
       it to show progress, and nothing else in the file implies it.
     start_step: Step training started from (non-zero when resuming).
     config: Run configuration, stored verbatim for reference in the viewer.
+    carried: Totals this run started its counters from, as returned by
+      read_resume_state. Recording them is what lets a later resume tell the
+      part of a 'sources' record that this run trained from the part it
+      inherited, instead of adding the inherited part in twice.
   """
 
-  def __init__(self, path, total_steps=None, start_step=0, config=None):
+  def __init__(self, path, total_steps=None, start_step=0, config=None,
+               carried=None):
     path = Path(path)
     if path.is_dir() or path.suffix == '':
       path = path / STATS_FILENAME
@@ -90,6 +98,7 @@ class StatsLogger:
       'total_steps': total_steps,
       'start_step': start_step,
       'config': _jsonable(config or {}),
+      'carried': _jsonable(carried) if carried else None,
     })
 
   def _write(self, record):
@@ -188,6 +197,120 @@ def read_stats(path):
       if record is not None:
         merge_record(run, record)
   return run
+
+
+# Per-source keys that count something cumulative, and so can be added across
+# the segments of a restarted run. Everything else a source record carries is
+# a ratio (actual_weight, target_weight) or a snapshot (buffer_size, epoch),
+# and is taken from the most recent segment instead. trained_tokens belongs
+# here even though get_stats() derives it: it is a fixed multiple of a counter,
+# so summing increments gives the same answer as recomputing from the total.
+_CUMULATIVE_SOURCE_KEYS = frozenset((
+  # MixtureDataset
+  'docs_read', 'docs_skipped', 'tokens_read', 'sequences_generated',
+  'trained_tokens',
+  # SFTMixtureDataset
+  'examples_used', 'examples_skipped', 'examples_dropped',
+  'prompt_tokens', 'response_tokens',
+))
+
+
+def read_resume_state(path, start_step=None):
+  """Mixture usage counters a resumed run should carry over from earlier ones.
+
+  Resuming rebuilds the data iterator from scratch, so without this its tallies
+  drop back to zero at the resume point and the run looks like it has trained
+  on a fraction of the data it has actually seen.
+
+  A file holds one segment per 'run' record, and the totals are the sum of what
+  each segment contributed rather than the last value written: a run that
+  started its counters at zero -- every run before this existed -- contributes
+  its whole last record, while one that continued from earlier totals declares
+  them in its 'run' record and contributes only what it added on top. Reading
+  it this way both continues a healthy file and repairs one whose counters
+  already dropped back to zero part-way through. Records past `start_step` are
+  ignored: they describe steps the resumed run is about to redo.
+
+  The result undercounts by whatever a segment trained after its last record --
+  a killed run stops between two log points -- which is at most one logging
+  period per interruption.
+
+  Args:
+    path: Stats JSONL file, or a directory holding one. A missing file is not
+      an error: a fresh run simply has nothing to continue from.
+    start_step: Step training resumes at. None accepts every record.
+
+  Returns:
+    Dict with 'sources' (per-source statistics shaped like the ones passed to
+    log_sources, empty when the file holds none) and 'batches' (int).
+  """
+  path = Path(path)
+  if path.is_dir() or path.suffix == '':
+    path = path / STATS_FILENAME
+
+  totals = {'sources': {}, 'batches': 0}
+  if not path.exists():
+    return totals
+
+  empty = {'sources': {}, 'batches': 0}
+  # Last source record of the segment being read (None until it logs one), and
+  # the totals that segment inherited when it started.
+  last = None
+  carried = empty
+
+  def close_segment():
+    """Fold the segment just read into the running totals."""
+    nonlocal last, carried
+    if last is not None:
+      for name, stats in last['sources'].items():
+        if not isinstance(stats, dict):
+          continue
+        running = totals['sources'].setdefault(name, {})
+        inherited = carried['sources'].get(name) or {}
+        for key, value in stats.items():
+          if (key in _CUMULATIVE_SOURCE_KEYS and not isinstance(value, bool)
+              and isinstance(value, (int, float))):
+            added = value - (inherited.get(key) or 0)
+            running[key] = running.get(key, 0) + max(added, 0)
+          else:
+            # Ratios and snapshots: the newest reading wins.
+            running[key] = value
+      totals['batches'] += max(last['batches'] - carried['batches'], 0)
+    last = None
+    carried = empty
+
+  with open(path, 'r', encoding='utf-8') as f:
+    for line in f:
+      record = _parse_line(line)
+      if record is None:
+        continue
+      kind = record.get('type')
+      if kind == 'run':
+        close_segment()
+        inherited = record.get('carried')
+        if isinstance(inherited, dict):
+          carried = {
+            'sources': inherited.get('sources') or {},
+            'batches': inherited.get('batches') or 0,
+          }
+        continue
+      if kind != 'sources':
+        continue
+      step = record.get('step')
+      if (start_step is not None and isinstance(step, (int, float))
+          and not isinstance(step, bool) and step > start_step):
+        continue
+      sources = record.get('sources')
+      if not isinstance(sources, dict):
+        continue
+      batches = record.get('batches')
+      last = {
+        'sources': sources,
+        'batches': int(batches) if isinstance(batches, (int, float)) else 0,
+      }
+  close_segment()
+
+  return totals
 
 
 def _parse_line(line):

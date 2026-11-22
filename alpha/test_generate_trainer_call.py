@@ -194,26 +194,43 @@ def test_warmup_frac_never_reaches_the_command_line(tmp_path, monkeypatch,
   assert '--warmup-frac' not in out
 
 
-def test_every_preset_declares_exactly_one_kind_of_warmup(monkeypatch, capsys):
-  # resolve_warmup_steps refuses both and neither, so a preset carrying a
-  # leftover warmup_steps beside a new warmup_frac fails at generation time
-  # rather than silently picking one.
-  for name, config in gen.TRAINING_CONFIGS.items():
-    declared = [k for k in ('warmup_frac', 'warmup_steps') if k in config]
-    assert len(declared) == 1, f"{name} declares {declared}"
+def test_every_preset_declares_its_warmup_as_a_fraction(monkeypatch, capsys):
+  """One warmup strategy for the whole table, as of 2026-11-22.
 
-  for broken in [{'warmup_frac': 0.03, 'warmup_steps': 40}, {}]:
-    with pytest.raises(SystemExit, match='exactly one'):
+  A literal count makes one preset name denote a different schedule at every
+  budget, which is how the 124M bf16 preset came to carry 200 steps while the
+  README documented 715 for the same run. resolve_warmup_steps refuses a
+  literal, so a preset reverting to one fails at generation time rather than
+  quietly reintroducing a budget-dependent schedule.
+  """
+  for name, config in gen.TRAINING_CONFIGS.items():
+    assert 'warmup_frac' in config, f"{name} declares no warmup_frac"
+    assert 'warmup_steps' not in config, (
+      f"{name} declares a literal warmup_steps; warmup is a fraction")
+
+  for broken in [{'warmup_frac': 0.03, 'warmup_steps': 40},
+                 {'warmup_steps': 40}, {}]:
+    with pytest.raises(SystemExit, match="'warmup_frac'"):
       gen.resolve_warmup_steps(1000, broken)
 
 
-def test_documented_pretraining_warmup_is_unchanged(monkeypatch, capsys):
-  # 8b, not the 2b this run was originally recorded as: since 2026-08-17 a
-  # budget counts tokens streamed rather than micro-batches, and the run
-  # streamed 4x what it asked for. Same 390,625 steps, same command.
-  warmup, steps, _ = warmup_and_steps(None, monkeypatch, capsys, '8b',
-                                      'gpt124m_ctx512_fp32')
-  assert (warmup, steps) == (4000, 390625)
+def test_pretraining_warmup_follows_the_budget_too(monkeypatch, capsys):
+  """Pretraining presets took a fraction like the rest of the table in 11/2026.
+
+  The step counts are the documented ones and must not move -- 8b, not the 2b
+  this run was originally recorded as, since a budget has counted tokens
+  streamed rather than micro-batches since 2026-08-17. The warmups did move,
+  from literal counts to 3% of the run: 4000 -> 11,719 for fp32 and 200 -> 572
+  for bf16. At these two budgets both land closer to GPT-3's 375M warmup
+  *tokens* than the literals did (240M and 300M against 82M and 105M), but
+  that is a property of these budgets rather than of the fraction: 3% holds a
+  constant share, not a constant token count. See resolve_warmup_steps.
+  """
+  for budget, preset, expected in [('8b', 'gpt124m_ctx512_fp32',
+                                    (11719, 390625)),
+                                   ('10b', 'gpt124m_ctx512_bf16', (572, 19073))]:
+    assert warmup_and_steps(None, monkeypatch, capsys, budget,
+                            preset)[:2] == expected, preset
 
 
 def test_budget_smaller_than_one_step_is_refused(tmp_path, monkeypatch):
@@ -297,6 +314,31 @@ def test_bf16_preset_hits_the_target_tokens_per_step(monkeypatch, capsys):
   assert '--gradient-accumulation-steps 64' in out
 
 
+def test_both_pretraining_presets_hold_the_half_million_token_batch(monkeypatch,
+                                                                     capsys):
+  """GPT-3's 0.5M-token batch is the target for pretraining, at either size.
+
+  Only the 124M preset was pinned before, so the 354M one could have drifted
+  silently -- and its comment explicitly asks future editors to hold
+  batch_size x gradient_accumulation_steps at 1024 if the measured micro-batch
+  optimum moves, which nothing was checking. The fine-tuning presets are
+  excluded on purpose: their unit is examples per step, not tokens.
+  """
+  pretraining = {name: config for name, config in gen.TRAINING_CONFIGS.items()
+                 if config.get('task_name') != 'instruction_tuning'
+                 and config['dtype'] == 'bfloat16'}
+  assert len(pretraining) == 2, sorted(pretraining)
+
+  for name, config in pretraining.items():
+    sequences = config['batch_size'] * config['gradient_accumulation_steps']
+    assert sequences == 1024, f"{name}: {sequences} sequences per step"
+    assert sequences * config['max_length'] == 524_288, name
+
+    monkeypatch.setattr('sys.argv', ['gen', '10b', '--config-name', name])
+    gen.main()
+    assert 'Effective tokens/step:    524,288' in capsys.readouterr().out, name
+
+
 # --- The preset naming scheme ----------------------------------------------
 
 def test_every_preset_name_matches_what_it_configures(monkeypatch, capsys):
@@ -364,15 +406,30 @@ def test_presets_pin_their_dtype_explicitly(monkeypatch, capsys):
     assert f'--dtype {dtype}' in capsys.readouterr().out
 
 
+def test_every_preset_writes_under_checkpoints_named_for_itself(monkeypatch,
+                                                                 capsys):
+  """./checkpoints/checkpoints_<preset>, with logdir the same directory.
+
+  Two presets sharing a directory would interleave their checkpoints and leave
+  resolve_checkpoint picking across both; names that match nothing (the bf16
+  preset pointed at ./checkpoints_large_bf16, while its run is in
+  ./checkpoints/checkpoints_gpt124m_ctx512_bf16) mean reading the table to
+  find where a run went. Directories moved onto this convention 2026-11-22.
+  """
+  for name, config in gen.TRAINING_CONFIGS.items():
+    expected = f'./checkpoints/checkpoints_{name}'
+    assert config['checkpoint_dir'] == expected, name
+    assert config['logdir'] == expected + '/', name
+
+
 def test_bf16_preset_writes_to_its_own_directory(monkeypatch, capsys):
-  # Sharing checkpoints_large would interleave two runs' checkpoints in one
-  # directory, and resolve_checkpoint would then pick across both.
+  # The convention above, through the generated command rather than the table.
   monkeypatch.setattr('sys.argv',
                       ['gen', '10b', '--config-name', 'gpt124m_ctx512_bf16'])
   gen.main()
   out = capsys.readouterr().out
-  assert '--checkpoint-dir ./checkpoints_large_bf16' in out
-  assert '--logdir ./checkpoints_large_bf16/' in out
+  assert '--checkpoint-dir ./checkpoints/checkpoints_gpt124m_ctx512_bf16' in out
+  assert '--logdir ./checkpoints/checkpoints_gpt124m_ctx512_bf16/' in out
 
 
 def test_budget_below_one_accumulated_step_is_refused(monkeypatch):

@@ -27,8 +27,8 @@ alpha/
 ├── convert_hf_gpt2_to_jax.py     # HF GPT-2 weights -> this repo's checkpoint format
 ├── plot_training.py              # loss/perplexity curves from checkpoint metrics
 ├── stats_viewer.py               # local web viewer for stats.jsonl (live charts + mixture state)
-├── mixture_config_pretrain_v1.json      # dataset mixture for the pretraining runs
-├── mixture_config_instructions_v1.json  # instruction mixture for the fine-tuning stage
+├── mixture_config_pretrain_v{1,2}.json      # dataset mixture for the pretraining runs (v2 adds code)
+├── mixture_config_instructions_v{1,2}.json  # instruction mixture for the fine-tuning stage (v2 adds code)
 ├── lib/
 │   ├── attention.py              # CasualAttention, MultiHeadAttention (causal, batched)
 │   ├── transformer.py            # pre-LN block + 4x GELU feed-forward
@@ -227,6 +227,19 @@ human-written, the quality anchor against Alpaca's synthetic uniformity; and eve
 is the only multi-turn source, which matters because [chat_jax.py](chat_jax.py) keeps five exchanges
 of history at inference — without it the whole chat path is out of distribution.
 
+[mixture_config_instructions_v2.json](mixture_config_instructions_v2.json), the mixture the 354M
+fine-tuning preset reads, adds the register v1 has none of: Python coding instructions
+(`HuggingFaceTB/smoltalk`, `self-oss-instruct` config, 0.20), so the code the 354M base model saw in
+[mixture_config_pretrain_v2.json](mixture_config_pretrain_v2.json) is reachable through an
+instruction rather than only through completion. Alpaca-cleaned drops to 0.22 and Dolly to 0.18 to
+pay for it, mostly the former as the most redundant of the five; the other three are unchanged.
+`self-oss-instruct` over the shorter alternatives (`iamtarun/python_code_instructions_18k_alpaca`,
+`sahil2801/CodeAlpaca-20k`) because its answers explain and then give a documented function, which is
+the shape wanted at inference, and because it is `messages`-shaped like everyday-conversations and so
+arrives through the same chat path. It is also the longest source here — median 347 formatted tokens
+against Alpaca-cleaned's 152, and 17% exceed `max_length` and are dropped. Drops are re-drawn, so the
+realized share is the full 20%; what they cost is a skew toward the shorter answers.
+
 **Format.** Single-turn examples render as:
 
 ```
@@ -262,9 +275,10 @@ python trainer.py \
   --model-name gpt-124m-short-context \
   --train-steps 19073 --batch-size 16 --max-length 512 \
   --gradient-accumulation-steps 64 --dtype bfloat16 \
-  --learning-rate 6e-4 --weight-decay 0.1 --warmup-steps 715 \
-  --checkpoint-dir ./checkpoints_large_bf16 --logdir ./checkpoints_large_bf16/ \
-  --eval-every 190 --checkpoint-every 953 --stats-every 190
+  --learning-rate 6e-4 --weight-decay 0.1 --warmup-steps 572 \
+  --checkpoint-dir ./checkpoints/checkpoints_gpt124m_ctx512_bf16 \
+  --logdir ./checkpoints/checkpoints_gpt124m_ctx512_bf16/ \
+  --eval-every 190 --checkpoint-every 476 --stats-every 190
 ```
 
 That is 10B tokens at 524,288 tokens per optimizer step — the batch GPT-3 125M and nanoGPT use —
@@ -313,14 +327,14 @@ Instruction tuning on top of a pretrained run:
 python trainer.py \
   --task-name instruction_tuning \
   --mixture-config mixture_config_instructions_v1.json \
-  --load-from checkpoints_large/checkpoint_final.pkl \
+  --load-from checkpoints/checkpoints_gpt124m_ctx512_bf16/checkpoint_final.pkl \
   --model-name gpt-124m-short-context \
   --train-steps 1525 --batch-size 16 --max-length 512 \
   --gradient-accumulation-steps 4 \
   --learning-rate 3e-5 --weight-decay 0.0 --warmup-steps 46 \
   --checkpoint-dir ./checkpoints/checkpoints_gpt124m_ctx512_instructions_bf16 \
   --logdir ./checkpoints/checkpoints_gpt124m_ctx512_instructions_bf16/ \
-  --eval-every 15 --checkpoint-every 76
+  --eval-every 15 --checkpoint-every 38 --stats-every 15
 ```
 
 `--learning-rate 3e-5`, not the pretraining 5e-4 this preset used to inherit: `--load-from` restores
@@ -337,7 +351,7 @@ python generate_trainer_call.py 10b
 # the old float32 recipe
 python generate_trainer_call.py 8b --config-name gpt124m_ctx512_fp32
 python generate_trainer_call.py 5m --config-name gpt124m_ctx512_instructions_bf16 \
-  --load-from ./checkpoints_large
+  --load-from ./checkpoints/checkpoints_gpt124m_ctx512_bf16
 # the 354M model
 python generate_trainer_call.py 10b --config-name gpt354m_ctx512_bf16
 ```
@@ -368,13 +382,18 @@ python bench_dtype.py --model-name gpt-354m-short-context
 
 If the optimum moves, keep `batch_size × gradient_accumulation_steps` at 1024 so the run still sees
 524,288 tokens per optimizer step. Everything else in the preset follows GPT-3 350M, whose shape
-this is: a 0.5M-token batch, `learning_rate` 3e-4 (half the 125M's 6e-4), and 715 warmup steps
-(GPT-3's 375M warmup tokens ÷ 524,288).
+this is: a 0.5M-token batch, `learning_rate` 3e-4 (half the 125M's 6e-4), and a warmup GPT-3 sizes
+at 375M tokens — 715 steps at this batch. The preset declares `warmup_frac` 0.03 rather than that
+count, which comes to 715 only near a 12.5b budget; see below.
 
 They were `large` / `large_bf16` / `instructions` until 2026-08-17; `large` dated from a time when
 the only other preset was the same model at a 256-token context and never meant model size — at
-124M this is GPT-2 *small*. The checkpoint and log directories still say `large` — they name runs
-that already exist on disk — but `mixture_config_large.json` was renamed to
+124M this is GPT-2 *small*. Every preset writes to `./checkpoints/checkpoints_<preset name>`, with
+`--logdir` the same directory, so nothing has to be looked up to know where a run landed and two
+presets can never share a directory — which would interleave their checkpoints and leave
+`--load-from` resolving across both. The directories kept the old `large` names until 2026-11-22;
+runs made before then are still on disk under those paths, and the results table below lists them.
+`mixture_config_large.json` was renamed to
 `mixture_config_pretrain_v1.json` alongside the presets, since a corpus belongs to a training stage
 rather than to a model size and the same file feeds every pretraining run.
 
@@ -384,18 +403,24 @@ as "4x requested"; budgets written down under the old meaning are `gradient_accu
 times smaller than the number that now reproduces them, which is why the documented
 390,625-step run above is `8b` rather than `2b`.
 
-The token budget drives all three presets. Instruction runs used to be pinned to 250 steps regardless
+The token budget drives all five presets. Instruction runs used to be pinned to 250 steps regardless
 of what was asked for, which made sense when the only fine-tuning data was 1,100 examples; with a
 real mixture behind it the budget is the thing worth choosing.
 
-Warmup follows the budget for the fine-tuning presets, which declare a `warmup_frac` (0.03) instead
-of a step count — 50m buys 1,525 steps and 46 of warmup, 200m buys 6,103 and 183. A literal count
-would make one preset name mean a different schedule at every budget: the 40 these presets used to
-carry is 16 % of a 5m run and 0.8 % of a 100m one. Below `MIN_WARMUP_STEPS` (20) the fraction gives
-way to the floor, since warming up over five steps is a step change in learning rate rather than a
-ramp; below 80 steps even the floor is capped at a quarter of the run, because the trainer rejects
-`warmup_steps >= train_steps`. The pretraining presets keep literal counts — theirs are sized
-against GPT-3's 375M warmup *tokens*, which a share of the run would not track.
+Warmup follows the budget for every preset: each declares a `warmup_frac` (0.03) rather than a step
+count, and `generate_trainer_call.py` refuses a preset carrying a literal one. 50m buys 1,525 steps
+and 46 of warmup, 200m buys 6,103 and 183.
+
+The two forms fix different quantities and neither fixes both. A literal count holds the warmup
+constant in tokens and lets its share of the run float; a fraction holds the share and lets the
+tokens follow the budget. The share is what the schedule's shape depends on and the one that drifts
+unnoticed — the 40 the fine-tuning presets used to carry is 16 % of a 5m run and 0.8 % of a 100m
+one, and the 200 the bf16 pretraining preset carried until 2026-11-22 is 1.0 % of a 10b run against
+4.2 % of a 2.5b one, under one name. So 0.03 is a schedule choice, not a way of hitting GPT-3's
+375M warmup *tokens*: 3 % comes to that figure only near 12.5b, while at 10b it is 572 steps / 300M
+tokens and the 28b run on disk warmed up over 1,602 steps / 840M. Below `MIN_WARMUP_STEPS` (20) the fraction gives way to the floor, since warming up
+over five steps is a step change in learning rate rather than a ramp; below 80 steps even the floor
+is capped at a quarter of the run, because the trainer rejects `warmup_steps >= train_steps`.
 
 `--load-from` takes the *directory* of the run to start from and resolves it to a file —
 `checkpoint_final.pkl`, or the highest-numbered checkpoint if the run was interrupted. It is
@@ -416,8 +441,8 @@ Two things the summary now spells out, because the budget alone is misleading:
 ## Inference
 
 ```bash
-python chat_jax.py checkpoints_large/checkpoint_final.pkl --temperature 0.7 --max-tokens 100
-python chat_jax.py checkpoints_large_instructions/checkpoint_final.pkl --instruction-format
+python chat_jax.py checkpoints/checkpoints_large/checkpoint_final.pkl --temperature 0.7 --max-tokens 100
+python chat_jax.py checkpoints/checkpoints_large_instructions/checkpoint_final.pkl --instruction-format
 ```
 
 `--instruction-format` wraps the prompt in `<|user|>` / `<|assistant|>` and keeps the last 5
@@ -438,7 +463,7 @@ trainer writes. Point it at a directory; it finds every stats file underneath an
 that polls while training runs:
 
 ```bash
-python stats_viewer.py ./checkpoints_large        # http://127.0.0.1:6007/
+python stats_viewer.py ./checkpoints              # http://127.0.0.1:6007/
 python stats_viewer.py . --port 8080 --open       # every run in the project, at once
 python stats_viewer.py . --host 0.0.0.0           # reachable from other machines
 ```
@@ -495,8 +520,8 @@ The converter splits HF's fused `c_attn` into this repo's three `Dense` layers, 
 **Curves from checkpoint metrics:**
 
 ```bash
-python plot_training.py --checkpoint-dir ./checkpoints_large --output curves.png --no-show
-python plot_training.py --checkpoint-dir ./checkpoints_large --detailed   # + generalization gap
+python plot_training.py --checkpoint-dir ./checkpoints/checkpoints_large --output curves.png --no-show
+python plot_training.py --checkpoint-dir ./checkpoints/checkpoints_large --detailed   # + generalization gap
 ```
 
 **Generation quality** ([generation_evaluation/](generation_evaluation/)) — generate to JSON per
@@ -504,7 +529,7 @@ model, then compare side by side, optionally with an LLM judge scoring coherence
 relevance / quality 1–10:
 
 ```bash
-python generation_evaluation/generate.py checkpoints_large/checkpoint_final.pkl \
+python generation_evaluation/generate.py checkpoints/checkpoints_large/checkpoint_final.pkl \
   --output generation_evaluation/outputs/trained.json --model-label trained
 python generation_evaluation/generate.py checkpoints_gpt2/gpt2_hf_converted.pkl \
   --output generation_evaluation/outputs/gpt2.json --model-label gpt2 --model-name gpt-124m

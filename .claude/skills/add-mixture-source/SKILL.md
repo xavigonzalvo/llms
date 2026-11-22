@@ -14,10 +14,20 @@ Work in `alpha/`. Use `./venv/bin/python` — the venv has `datasets` and JAX.
 
 ## First: which config?
 
-There are two, they are not interchangeable, and the same dataset almost never
-belongs in both.
+There are two kinds, they are not interchangeable, and the same dataset almost
+never belongs in both.
 
-| | `mixture_config_pretrain_v1.json` | `mixture_config_instructions_v1.json` |
+Each kind is versioned, and a version that a completed run consumed is frozen
+(see below) -- so adding a source means forking to the next version, not
+editing the current one. As of 2026-11-22 the files are
+`mixture_config_pretrain_v1.json` and `_v2.json` (v2 adds `codeparrot_python`,
+4 sources; used by `gpt354m_ctx512_bf16`), and
+`mixture_config_instructions_v1.json` and `_v2.json` (v2 adds `code_python`,
+6 sources; used by `gpt354m_ctx512_instructions_bf16`). The 124M presets still
+read the v1 of each. Check `TRAINING_CONFIGS` in `generate_trainer_call.py` for
+what a given preset reads rather than assuming.
+
+| | pretraining config (`_pretrain_v*.json`) | SFT config (`_instructions_v*.json`) |
 |---|---|---|
 | Stage | pretraining (`--task-name train`) | fine-tuning (`--task-name instruction_tuning`) |
 | Loader | `lib/data_utils_mixture.py` | `lib/data_utils_sft.py` |
@@ -57,7 +67,8 @@ good" but "what kind of text does this model currently never see". A 124M model
 at ~2B tokens has very little capacity to spare, so each source should buy a
 register the others do not cover.
 
-The existing three and what each is for:
+The existing sources and what each is for (v1; v2 adds `codeparrot_python`
+for Python source):
 
 | Source | Register |
 |---|---|
@@ -154,7 +165,7 @@ not an error. `--batches 100+` to watch it converge.
 
 ## 6. The instruction-tuning config
 
-`mixture_config_instructions_v1.json` mixes examples, not tokens. Same weighted
+The SFT config mixes examples, not tokens. Same weighted
 sampling, same hash holdout, same "weights must sum to 1.0" rule — but a source
 declares a **template** and a **field map** instead of a `text_field`, because
 SFT corpora disagree on both the shape of an example and the names of its
@@ -197,11 +208,11 @@ Top-level keys: `max_length` (what every sequence is padded to), `mask_prompt`
 (leave true — false is the pretraining objective), `on_overflow` (`drop` or
 `truncate` for examples that exceed `max_length`).
 
-**Pick sources for capability, not register.** The existing five each buy
-something distinct: bulk short instructions (Alpaca-cleaned), grounded
-answering from a passage (Dolly), human-written quality (no_robots), multi-turn
-dialogue (SmolTalk everyday-conversations — the only source matching how
-`chat_jax.py` prompts), and continuity with the pre-mixture runs
+**Pick sources for capability, not register.** v1's five each buy something
+distinct: bulk short instructions (Alpaca-cleaned), grounded answering from a
+passage (Dolly), human-written quality (no_robots), multi-turn dialogue
+(SmolTalk everyday-conversations — the only source matching how `chat_jax.py`
+prompts), and continuity with the pre-mixture runs
 (`data/instruction-data.json`, capped at 0.10). Adding a source that duplicates
 one of those mostly just takes weight from the rest.
 
@@ -213,7 +224,7 @@ them — check the `Dropped:` line in the stats output after verifying.
 Verify the same way, with the same tool:
 
 ```bash
-./venv/bin/python check_mixture.py mixture_config_instructions_v1.json
+./venv/bin/python check_mixture.py mixture_config_instructions_v2.json
 ```
 
 It sniffs which config kind it was given. For the SFT one it additionally

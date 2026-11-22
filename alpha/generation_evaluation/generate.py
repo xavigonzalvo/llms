@@ -5,11 +5,11 @@ This allows generation to be done separately from comparison.
 Takes a single checkpoint file, or a directory to sweep every checkpoint in it:
 
   # one checkpoint -> one JSON file
-  python generate.py ../checkpoints_large_bf16/checkpoint_2380.pkl \\
+  python generate.py ../checkpoints/checkpoints_gpt124m_ctx512_bf16/checkpoint_2380.pkl \\
       --output outputs/step2380.json --model-label step2380
 
   # every checkpoint in a run -> one JSON file each, in a directory
-  python generate.py ../checkpoints_large_bf16 --output outputs/sweep \\
+  python generate.py ../checkpoints/checkpoints_gpt124m_ctx512_bf16 --output outputs/sweep \\
       --model-label bf16 --skip-existing
 
 A sweep loads the model, regenerates the mask buffers and compiles the

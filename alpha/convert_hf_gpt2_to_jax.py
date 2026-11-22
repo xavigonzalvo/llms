@@ -141,8 +141,8 @@ def main():
     parser.add_argument(
         '--output',
         type=str,
-        default='checkpoints_large/gpt2_hf_converted.pkl',
-        help='Output checkpoint path (default: checkpoints_large/gpt2_hf_converted.pkl)'
+        default='checkpoints/checkpoints_gpt2/gpt2_hf_converted.pkl',
+        help='Output checkpoint path (default: checkpoints/checkpoints_gpt2/gpt2_hf_converted.pkl)'
     )
     args = parser.parse_args()
 
